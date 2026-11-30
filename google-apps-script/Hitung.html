@@ -9,7 +9,7 @@
 <title>Hitung Stok Gudang</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap">
 <style>
 :root{
   color-scheme:light;
@@ -677,6 +677,33 @@ details.devd[open] summary::after{transform:rotate(180deg)}
 .cond-good{display:inline-block;margin-left:6px;padding:1px 7px;border-radius:999px;background:var(--ok-bg);color:var(--ok);font-size:11px;font-weight:700;font-family:var(--body)}
 .rk-bad{margin-top:8px;font-size:12.5px;color:var(--minus);background:var(--minus-bg);border-radius:10px;padding:6px 10px}
 
+/* ===== unslop polish: warna solid, bayangan netral, bobot huruf lebih tenang ===== */
+:root{--shadow:0 4px 16px rgba(15,27,51,.08);--shadow-s:0 1px 4px rgba(15,27,51,.06)}
+@media (prefers-color-scheme: dark){:root{--shadow:0 4px 16px rgba(0,0,0,.35);--shadow-s:0 1px 4px rgba(0,0,0,.25)}}
+.login-wrap{background:var(--brand-deep)}
+.login-box{border-radius:20px;box-shadow:0 12px 32px rgba(0,0,0,.2)}
+.login-box h1{font-weight:600;letter-spacing:0}
+.mark{font-weight:600;letter-spacing:0}
+.top{background:var(--brand)}
+@media (prefers-color-scheme: dark){.top{background:var(--brand-deep)}}
+.brand-t{font-weight:600}
+.devchip b{font-weight:600}
+.sync{font-weight:500}
+.sync.ok i::after{content:none}
+.sync-info{font-weight:600}
+h3{font-weight:600;letter-spacing:0}
+.hero-ico,.dv-av,.camfab{background:var(--brand);box-shadow:none}
+@media (max-width:760px){.tabs .fab{background:var(--brand);box-shadow:0 4px 12px rgba(15,27,51,.18)}
+  .tabs{box-shadow:0 -1px 0 var(--line),0 -4px 16px rgba(15,27,51,.06)}}
+.hero-k,.dv-nm,.prod-n,.scan-t{font-weight:600;letter-spacing:0}
+.hero-v b,.hero-units b,.tile .v,.ng-n b{font-weight:600;letter-spacing:0}
+.bar i{background:var(--brand)}
+.bar-meta b,.stp,.q label,.q input,.log .qv,.mi .qv,.it-q,.qty-h,.q-isi label,.you,.log-edit .le-in input{font-weight:600}
+.tile,.tile:nth-child(n){background:var(--surface-2);border:1px solid var(--line);border-radius:12px;padding:12px}
+@media (prefers-color-scheme: dark){.tile,.tile:nth-child(n){background:var(--surface-2)}}
+.rk-bad em,em{font-style:normal}
+.rk-bad em{color:var(--ink-2)}
+
 </style>
 </head>
 <body data-mode="hitung">
@@ -706,7 +733,7 @@ details.devd[open] summary::after{transform:rotate(180deg)}
     </div>
     <div class="greet">
       <div class="greet-l">
-        <div class="greet-hi">Halo, selamat menghitung</div>
+        <div class="greet-hi">Penghitung</div>
         <button class="devchip" id="devChip" type="button">Atur nama device</button>
       </div>
       <div class="greet-r">
