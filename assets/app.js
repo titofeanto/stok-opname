@@ -91,8 +91,17 @@ function ago(iso){
   if (s < 60) return 'baru saja'; if (s < 3600) return Math.floor(s/60) + ' mnt lalu';
   if (s < 86400) return Math.floor(s/3600) + ' jam lalu'; return fmtDate(iso);
 }
-let toastT;
-function toast(msg){ const t = $('#toast'); t.textContent = msg; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => t.hidden = true, 2200); }
+let toastT, undoCb = null;
+function toast(msg){ undoCb = null; const t = $('#toast'); t.textContent = msg; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => t.hidden = true, 2200); }
+// toast dengan tombol Urungkan: dipakai untuk aksi yang bisa dibalik (hapus hitungan, batalkan scan)
+function toastUndo(msg, restore){
+  const t = $('#toast'); clearTimeout(toastT);
+  const s = document.createElement('span'); s.textContent = msg;
+  const b = document.createElement('button'); b.type = 'button'; b.className = 'toast-act'; b.textContent = 'Urungkan';
+  b.addEventListener('click', () => { clearTimeout(toastT); t.hidden = true; const f = undoCb; undoCb = null; if (f) f(); });
+  t.textContent = ''; t.append(s, b); t.hidden = false; undoCb = restore;
+  toastT = setTimeout(() => { t.hidden = true; undoCb = null; }, 6000);
+}
 function showBanner(msg){ const b = $('#banner'); b.textContent = msg || ''; b.hidden = !msg; }
 function loadScript(src){
   return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = () => rej(new Error('Gagal memuat ' + src)); document.head.appendChild(s); });
@@ -505,7 +514,7 @@ function openCard(prod, code, unitHint){
   $('#pcMine').textContent = mineText(isi);
   updatePreview();
   const first = '#qK';
-  setTimeout(() => { $(first).focus(); $('#prodCard').scrollIntoView({block: 'nearest', behavior: 'smooth'}); }, 0);
+  setTimeout(() => { $(first).focus(); $('#prodCard').scrollIntoView({block: 'nearest', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'}); }, 0);
 }
 function mineText(isi){
   const c = S.current.code, parts = [];
@@ -986,6 +995,7 @@ function importImpact(p){
 }
 function renderDmsPreview(){
   const box = $('#dmsPreview'); const p = S.parsed;
+  const fileBtn = document.querySelector('.dms-act .btn.file'); if (fileBtn) fileBtn.classList.toggle('primary', !p || !!p.error);
   if (!p) { box.innerHTML = ''; return; }
   if (p.error) { box.innerHTML = `<div class="prevbox"><div class="neg">${esc(p.error)}</div></div>`; return; }
   const tot = p.items.reduce((a, i) => a + i.q, 0);
@@ -1071,7 +1081,7 @@ function renderSesi(){
     const cur = s.id === S.sessionId, closed = s.status === 'closed';
     const lbl = closed ? 'Ditutup' : 'Berjalan';
     const ico = `<span class="si ${closed ? 'off' : 'ok'}" title="${lbl}" role="img" aria-label="${lbl}"><svg viewBox="0 0 24 24">${closed ? '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>' : '<path d="M8 5l11 7-11 7z"/>'}</svg></span>`;
-    const use = cur ? '<span class="you">Dipakai</span>' : `<button class="btn sm primary" type="button" data-use="${esc(s.id)}">Pakai</button>`;
+    const use = cur ? '<span class="you">Dipakai</span>' : `<button class="btn sm" type="button" data-use="${esc(s.id)}">Pakai</button>`;
     const lnk = MODE === 'admin' ? `<button class="btn sm" type="button" data-copylink="${esc(s.id)}">Salin link</button><button class="btn sm danger" type="button" data-rotlink="${esc(s.id)}">Ganti link</button>` : '';
     const adm = MODE === 'admin' ? IB.tog('data-toggle="' + esc(s.id) + '"', closed ? 'Buka lagi sesi' : 'Tutup sesi', closed) + IB.del('data-sdel="' + esc(s.id) + '"', 'Hapus sesi') : '';
     return `<div class="sess ${cur ? 'cur' : ''}">${ico}<div class="it-i"><div class="nm">${esc(s.name)}</div><div class="sk">Dibuat ${esc(fmtDate(s.createdAt))} · <span class="pill ${closed ? 'closed' : 'open'}">${lbl}</span></div></div><div class="it-a">${use}${lnk}${adm}</div>${S.confirmRotate === s.id ? `<div class="confirm"><span>Link lama sesi "${esc(s.name)}" langsung mati. Penghitung perlu link baru. Hitungan tetap aman.</span><button class="btn sm danger" type="button" data-rotyes="${esc(s.id)}">Ya, ganti</button><button class="btn sm" type="button" data-rotno="1">Batal</button></div>` : ''}${S.confirmSess === s.id ? `<div class="confirm"><span>Hapus sesi "${esc(s.name)}" beserta hitungan semua device di Google Sheet? Tidak bisa dibatalkan.</span><button class="btn sm danger" type="button" data-sdelyes="${esc(s.id)}">Ya, hapus</button><button class="btn sm" type="button" data-scancel="1">Batal</button></div>` : ''}</div>`;
@@ -1209,7 +1219,23 @@ on('#pcClose', 'click', () => { closeCard(); scanMsg(''); });
 
 on('#logList', 'click', e => {
   const b = e.target.closest('button'); if (!b) return;
-  if (b.dataset.undo) { S.editingLog = null; S.confirmLog = b.dataset.undo; renderHitungLists(); }
+  if (b.dataset.undo) {
+    const id = b.dataset.undo, loc = S.local, e = loc.log.find(x => x.id === id); if (!e) return;
+    const idx = loc.log.indexOf(e), saved = Object.assign({}, e);
+    const prev = loc.items[e.sku] ? Object.assign({}, loc.items[e.sku]) : null;
+    S.editingLog = null; S.confirmLog = null;
+    undoLog(id);
+    if (loc.log.some(x => x.id === id)) return;           // undoLog menolak (bukan aksi tambah)
+    const after = JSON.stringify(loc.items[saved.sku] || null);
+    toastUndo('Scan dibatalkan: ' + saved.sku, () => {
+      if (S.local !== loc || JSON.stringify(loc.items[saved.sku] || null) !== after) { toast('Tidak bisa diurungkan: hitungan ' + saved.sku + ' sudah berubah'); return; }
+      if (prev) loc.items[saved.sku] = prev; else delete loc.items[saved.sku];
+      markDirty(saved.sku);
+      loc.log.splice(Math.min(idx, loc.log.length), 0, saved);
+      S.plog.push({id: rid() + rid(), at: now(), sku: saved.sku, k: saved.k, l: saved.l, p: saved.p, aksi: 'tambah'});
+      afterChange(); toast('Scan dikembalikan: ' + saved.sku);
+    });
+  }
   else if (b.dataset.undoyes) { S.confirmLog = null; undoLog(b.dataset.undoyes); }
   else if (b.dataset.ledit) { S.confirmLog = null; S.editingLog = b.dataset.ledit; renderHitungLists(); setTimeout(() => $('#le-p') && $('#le-p').focus(), 0); }
   else if (b.dataset.lcancel) { S.editingLog = null; S.confirmLog = null; renderHitungLists(); }
@@ -1218,7 +1244,17 @@ on('#logList', 'click', e => {
 on('#myList', 'click', e => {
   const b = e.target.closest('button'); if (!b) return;
   if (b.dataset.edit) { S.editing = b.dataset.edit; S.confirmDel = null; renderHitungLists(); setTimeout(() => $('#e-l') && $('#e-l').focus(), 0); }
-  else if (b.dataset.del) { S.confirmDel = b.dataset.del; S.editing = null; renderHitungLists(); }
+  else if (b.dataset.del) {
+    const sku = b.dataset.del, loc = S.local, prev = Object.assign({}, loc.items[sku]);
+    S.editing = null; S.confirmDel = null;
+    delete loc.items[sku]; markDirty(sku);
+    addLog({sku, k: 0, l: 0, p: 0, aksi: 'hapus'}); afterChange();
+    toastUndo('Dihapus: ' + sku, () => {
+      if (S.local !== loc || loc.items[sku]) { toast('Tidak bisa diurungkan: hitungan ' + sku + ' sudah berubah'); return; }
+      loc.items[sku] = prev; markDirty(sku);
+      addLog({sku, k: prev.k || 0, l: prev.l || 0, p: prev.p || 0, aksi: 'koreksi'}); afterChange(); toast('Dikembalikan: ' + sku);
+    });
+  }
   else if (b.dataset.cancel) { S.editing = null; S.confirmDel = null; renderHitungLists(); }
   else if (b.dataset.delyes) {
     const sku = b.dataset.delyes; delete S.local.items[sku]; markDirty(sku); S.confirmDel = null;
@@ -1237,7 +1273,17 @@ on('#rkSearch', 'input', e => { S.rkSearch = e.target.value; S.rkLimit = 200; re
 on('#rkMore', 'click', () => { S.rkLimit += 300; renderRekap(); });
 on('#exportBtn', 'click', exportRekap);
 
-on('#dmsFile', 'change', e => { const f = e.target.files[0]; if (f) readDmsFile(f); e.target.value = ''; });
+const DMS_MAX = 10 * 1024 * 1024;
+on('#dmsFile', 'change', e => {
+  const f = e.target.files[0]; e.target.value = '';
+  const err = $('#dmsErr'); err.hidden = true; err.textContent = '';
+  if (!f) return;
+  const bad = msg => { err.textContent = msg; err.hidden = false; S.parsed = null; renderDmsPreview(); };
+  if (!/\.(xlsx|xls|csv|txt)$/i.test(f.name)) return bad('"' + f.name + '" bukan file Excel atau CSV. Pilih file .xlsx, .xls, .csv, atau .txt.');
+  if (!f.size) return bad('"' + f.name + '" kosong. Ekspor ulang dari DMS.');
+  if (f.size > DMS_MAX) return bad('File ' + (f.size / 1048576).toFixed(1).replace('.', ',') + ' MB, batasnya 10 MB. Hapus kolom atau sheet yang tidak perlu, lalu coba lagi.');
+  readDmsFile(f);
+});
 on('#dmsParseBtn', 'click', () => { const t = $('#dmsPaste').value; if (!t.trim()) return; S.parsed = parseDmsRows(parseDelimited(t), 'data tempel'); S.confirmImport = false; renderDmsPreview(); });
 on('#dmsPreview', 'click', e => {
   if (e.target.id === 'impBtn') { if (S.master.items.length) { S.confirmImport = true; renderDmsPreview(); } else importMaster(); }
