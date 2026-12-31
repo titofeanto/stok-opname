@@ -1304,6 +1304,9 @@ function selectSession(sid){
   if (sid) LS.set(MODE === 'hitung' ? 'so-session-h' : 'so-session', sid);
   const local = sid ? LS.json('so-st-' + sid) : null;
   S.local = local || {items: {}, log: []};
+  if (local && !local.lastChange) {
+    local.lastChange = Object.values(local.items).reduce((t, it) => Math.max(t, Date.parse(it.at) || 0), 0);
+  }
   S.dirty = (sid && LS.json('so-dirty-' + sid)) || {};
   S.plog = (sid && LS.json('so-plog-' + sid)) || [];
   S.ready = !!local;
@@ -1343,7 +1346,8 @@ async function fetchRekap(){
       // supaya kiriman berikutnya tidak menimpa angka lama.
       const items = {};
       S.remote.filter(r => r[0] === S.deviceId).forEach(r => { if (r[3] || r[4] || r[5]) items[r[2]] = {k: r[3], l: r[4], p: r[5], at: r[6]}; });
-      S.local = {items, log: []}; S.ready = true; saveLocal();
+      const lastChange = S.remote.reduce((t, r) => r[0] === S.deviceId ? Math.max(t, Date.parse(r[6]) || 0) : t, 0);
+      S.local = {items, log: [], lastChange}; S.ready = true; saveLocal();
     }
     renderAll();
   } catch(e){
@@ -1379,12 +1383,34 @@ async function pushSession(sid){
   const local = live ? S.local : (LS.json('so-st-' + sid) || {items: {}});
   const dirty = live ? S.dirty : (LS.json('so-dirty-' + sid) || {});
   const plog = live ? S.plog : (LS.json('so-plog-' + sid) || []);
+  // Antrean versi lama memakai ID acak. Pulihkan waktu penghapusan dari log.
+  for (const sku of Object.keys(dirty)) {
+    if (!(local.items[sku] && local.items[sku].at) && !/^\d{4}-/.test(dirty[sku])) {
+      const last = plog.slice().reverse().find(e => e.sku === sku);
+      dirty[sku] = (last && last.at) || now();
+      LS.put('so-dirty-' + sid, dirty);
+    }
+  }
   const sent = Object.assign({}, dirty);
   const logs = plog.slice(0, 300);
-  const items = Object.keys(sent).map(sku => { const it = local.items[sku] || {}; const w = wireItem(sku, it, (local.isi || {})[baseSku(sku)]); return {sku, k: w.k, l: w.l, p: w.p, at: it.at || now()}; });
+  const items = Object.keys(sent).map(sku => { const it = local.items[sku] || {}; const w = wireItem(sku, it, (local.isi || {})[baseSku(sku)]); return {sku, k: w.k, l: w.l, p: w.p, at: it.at || sent[sku]}; });
   try {
-    await API.post({action: 'push', sesi: sid, device_id: S.deviceId, device_nama: S.deviceName || 'Tanpa nama', items, log: logs, _code: codeFor(sid)});
+    const result = await API.post({action: 'push', sesi: sid, device_id: S.deviceId, device_nama: S.deviceName || 'Tanpa nama', items, log: logs, _code: codeFor(sid)});
     S.online = true; S.pushErr = null;
+    const current = sid === S.sessionId ? S.dirty : LS.json('so-dirty-' + sid) || {};
+    const conflicts = (result.skipped || []).filter(r => current[r.sku] === sent[r.sku]);
+    if (conflicts.length) {
+      const state = sid === S.sessionId ? S.local : LS.json('so-st-' + sid);
+      if (state) {
+        for (const {sku, k, l, p, at} of conflicts) {
+          if (k || l || p) state.items[sku] = {k, l, p, at};
+          else delete state.items[sku];
+          state.lastChange = Math.max(state.lastChange || 0, Date.parse(at));
+        }
+        if (sid !== S.sessionId) LS.put('so-st-' + sid, state);
+      }
+    }
+    if (conflicts.length) showBanner('Sesi ' + sid + ': hitungan terbaru dari Sheet dipakai. Periksa kembali SKU ' + conflicts.map(r => r.sku).join(', '));
     const ids = new Set(logs.map(l => l.id));
     if (sid === S.sessionId) {
       for (const [k, v] of Object.entries(sent)) if (S.dirty[k] === v) delete S.dirty[k];
@@ -1433,7 +1459,14 @@ addEventListener('offline', () => { S.online = false; renderSync(); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden && S.code && !$('#appScreen').hidden) { pushAll(); fetchRekap(); } });
 
 /* ================= hitung ================= */
-function markDirty(sku){ S.dirty[sku] = rid(); }
+function markDirty(sku){
+  // Waktu perubahan juga disimpan untuk koreksi ke nol dan Undo.
+  const local = S.local;
+  local.lastChange = Math.max(Date.now(), (local.lastChange || 0) + 1);
+  const at = new Date(local.lastChange).toISOString();
+  if (local.items[sku]) local.items[sku].at = at;
+  S.dirty[sku] = at;
+}
 function addLog(e){ const entry = Object.assign({id: rid() + rid(), at: now()}, e); S.local.log.unshift(entry); S.local.log = S.local.log.slice(0, 40); S.plog.push(entry); return entry; }
 function afterChange(){ saveLocal(); schedulePush(); renderHitungLists(); if (S.tab === 'rekap') renderRekap(); }
 S.editingLog = null; S.confirmLog = null;
@@ -2357,7 +2390,7 @@ on('#dmsMore', 'click', () => { S.dmsLimit += 300; renderDms(); });
 function saveDeviceName(){
   const v = $('#devName').value.trim().toUpperCase().slice(0, 40); if (!v) { $('#devName').focus(); return; }
   S.deviceName = v; S.nameEditing = false; LS.set('so-device-name', v); toast('Nama device: ' + v);
-  if (S.local && Object.keys(S.local.items).length) { const first = Object.keys(S.local.items)[0]; markDirty(first); saveLocal(); schedulePush(500); }
+  if (S.local && Object.keys(S.local.items).length) { const first = Object.keys(S.local.items)[0]; if (!S.dirty[first]) S.dirty[first] = rid(); saveLocal(); schedulePush(500); }
   renderAll();
 }
 function syncRequired(){

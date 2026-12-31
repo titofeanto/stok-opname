@@ -122,7 +122,15 @@ function jsonOut_(obj) {
 function locked_(fn) {
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(25000)) return jsonOut_({ error: 'busy', message: 'Server sedang sibuk, coba lagi.' });
-  try { return fn(); } finally { lock.releaseLock(); }
+  // flush sebelum lock dilepas: tanpa ini HP berikutnya bisa membaca Sheet yang belum terbarui
+  // dan menulis di baris yang sama, sehingga hitungan HP sebelumnya hilang.
+  try { return fn(); } finally { try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); } }
+}
+
+// Tambah baris kalau grid Sheet tidak cukup (tab baru hanya 1000 baris).
+function ensureRows_(sh, need) {
+  const max = sh.getMaxRows();
+  if (need > max) sh.insertRowsAfter(max, need - max + 500);
 }
 
 /* ---------------- sheets & config ---------------- */
@@ -316,24 +324,38 @@ function push_(ss, p) {
   const items = Array.isArray(p.items) ? p.items : [];
   const sh = ss.getSheetByName(SH.HITUNG);
   const v = sh.getDataRange().getValues();
-  const idx = {};
+  const idx = Object.create(null);
   for (let i = 1; i < v.length; i++) {
     if (String(v[i][0]) === sesi && String(v[i][1]) === dev) idx[String(v[i][3]) + (String(v[i][8] || '') === 'rusak' ? '#B' : '')] = i;
   }
-  const changed = [], appended = [];
-  items.forEach(it => {
+  // Validasi seluruh kiriman sebelum menulis. Satu baris per SKU dan kondisi.
+  const latest = new Map();
+  for (const it of items) {
     const key = String(it.sku || '').trim();
-    if (!key) return;
+    const time = Date.parse(it.at);
+    if (!key || key === '#B' || !Number.isFinite(time))
+      return jsonOut_({ error: 'bad_request', message: 'SKU atau waktu hitungan tidak valid.' });
+    if (!latest.has(key) || time > latest.get(key).time) latest.set(key, {it, time});
+  }
+  const changed = [], appended = [], skipped = [];
+  latest.forEach(({it, time}, key) => {
     const bad = /#B$/.test(key), sku = bad ? key.slice(0, -2) : key;
-    if (!sku) return;
-    const row = [sesi, dev, devName, sku, toInt_(it.k), toInt_(it.l), toInt_(it.p), String(it.at || new Date().toISOString()), bad ? 'rusak' : ''];
-    if (idx[key] != null) { v[idx[key]] = row; changed.push(idx[key]); }
-    else appended.push(row);
-  });
-  // Nama device ikut diperbarui di semua baris device ini.
-  Object.keys(idx).forEach(sku => {
-    const i = idx[sku];
-    if (String(v[i][2]) !== devName) { v[i][2] = devName; if (changed.indexOf(i) < 0) changed.push(i); }
+    const row = [sesi, dev, devName, sku, toInt_(it.k), toInt_(it.l), toInt_(it.p), new Date(time).toISOString(), bad ? 'rusak' : ''];
+    const i = idx[key];
+    if (i == null) { appended.push(row); return; }
+    const old = v[i];
+    const previous = old[7] instanceof Date ? old[7].getTime() : Date.parse(old[7]);
+    if (time <= previous) {
+      if ([4, 5, 6].some(j => row[j] !== Number(old[j]))) {
+        skipped.push({sku: key, k: Number(old[4]), l: Number(old[5]), p: Number(old[6]), at: new Date(previous).toISOString()});
+      } else if (time === previous && old[2] !== devName) {
+        old[2] = devName;
+        changed.push(i);
+      }
+      return;
+    }
+    v[i] = row;
+    changed.push(i);
   });
 
   if (changed.length > 25) {
@@ -341,7 +363,11 @@ function push_(ss, p) {
   } else {
     changed.forEach(i => sh.getRange(i + 1, 1, 1, 9).setValues([v[i].slice(0, 9)]));
   }
-  if (appended.length) sh.getRange(sh.getLastRow() + 1, 1, appended.length, 9).setValues(appended);
+  if (appended.length) {
+    const at = sh.getLastRow() + 1;
+    ensureRows_(sh, at + appended.length - 1);
+    sh.getRange(at, 1, appended.length, 9).setValues(appended);
+  }
 
   // Log: lewati id yang sudah pernah diterima (kiriman ulang saat sinyal putus).
   const logs = Array.isArray(p.log) ? p.log.slice(0, 500) : [];
@@ -354,13 +380,14 @@ function push_(ss, p) {
     });
     if (rows.length) {
       const lg = ss.getSheetByName(SH.LOG);
+      ensureRows_(lg, lg.getLastRow() + rows.length);
       lg.getRange(lg.getLastRow() + 1, 1, rows.length, rows[0].length).setValues(rows);
       const put = {};
       rows.forEach(r => { put['log_' + r[0]] = '1'; });
       cache.putAll(put, 21600);
     }
   }
-  return jsonOut_({ ok: true, saved: items.length, serverTime: new Date().toISOString() });
+  return jsonOut_({ ok: true, saved: changed.length + appended.length, skipped, serverTime: new Date().toISOString() });
 }
 
 function toInt_(x) { const n = parseInt(x, 10); return isNaN(n) ? 0 : n; }
