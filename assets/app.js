@@ -23,7 +23,13 @@ const LS = {
   del(k){ try { localStorage.removeItem(k); } catch(e){} },
   json(k){ try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : null; } catch(e){ return null; } },
   put(k, o){
-    if (!LS.set(k, JSON.stringify(o))) showBanner('Memori browser penuh. Hitungan terbaru mungkin tidak tersimpan di device ini. Sambungkan ke internet supaya hitungan terkirim ke Sheet.');
+    const v = JSON.stringify(o);
+    if (LS.set(k, v)) { LS.failed = false; return; }
+    // Penuh: buang cache stok DMS sesi lain (bisa diunduh ulang), lalu coba lagi.
+    LS.keys('so-master-').forEach(x => { if (x !== k && x !== masterKey(S.sessionId)) LS.del(x); });
+    if (LS.set(k, v)) { LS.failed = false; return; }
+    LS.failed = true;
+    showBanner('Memori browser penuh. Hitungan terbaru mungkin tidak tersimpan di device ini. Sambungkan ke internet supaya hitungan terkirim ke Sheet.');
   },
   keys(prefix){ const out = []; try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k && k.startsWith(prefix)) out.push(k); } } catch(e){} return out; }
 };
@@ -115,7 +121,13 @@ const S = {
   deviceName: (LS.get('so-device-name') || '').toUpperCase(),
   gudang: '',
   sessions: LS.json(K('so-sessions')) || [],
-  sessionId: (MODE === 'hitung' && (() => { const m = codeMap(), c = new URLSearchParams(location.search).get('k'); return c ? Object.keys(m).find(id => m[id] === c) || null : null; })()) || (MODE === 'hitung' ? LS.get('so-session-h') : LS.get('so-session')) || null,
+  // Link penghitung baru yang sesinya belum dikenal: jangan jatuh ke sesi lama, tunggu jawaban server.
+  sessionId: (() => {
+    if (MODE !== 'hitung') return LS.get('so-session') || null;
+    const c = (window.APP_CONFIG && window.APP_CONFIG.KODE_HITUNG) || new URLSearchParams(location.search).get('k');
+    if (!c) return LS.get('so-session-h') || null;
+    const m = codeMap(); return Object.keys(m).find(id => m[id] === c) || null;
+  })(),
   master: {meta:null, items:[]}, masterSid: null, bySku: new Map(), byCode: new Map(),
   local: null, dirty: {}, plog: [], ready: false,   // data device ini untuk sesi aktif
   remote: [], remoteAt: null, remoteSid: null,        // baris Hitung semua device
@@ -134,11 +146,18 @@ const API = {
   async get(params){
     const u = new URL(this.base());
     Object.entries(Object.assign({}, params, {code: (params && params._code) || S.code})).filter(([k]) => k !== '_code').forEach(([k, v]) => u.searchParams.set(k, v));
-    return this._json(await fetch(u.toString(), {cache: 'no-store'}));
+    return this._fetch(u.toString(), {cache: 'no-store'}, 60000);
   },
   async post(body){
-    return this._json(await fetch(this.base(), {method: 'POST', headers: {'Content-Type': 'text/plain;charset=utf-8'},
-      body: JSON.stringify(Object.assign({}, body, {code: body._code || S.code}, {_code: undefined}))}));
+    return this._fetch(this.base(), {method: 'POST', headers: {'Content-Type': 'text/plain;charset=utf-8'},
+      body: JSON.stringify(Object.assign({}, body, {code: body._code || S.code}, {_code: undefined}))}, body.action === 'importMaster' ? 180000 : 60000);
+  },
+  // Batas waktu: sinyal lemah bisa membuat permintaan menggantung dan menahan semua kiriman berikutnya.
+  async _fetch(url, opt, ms){
+    const ac = new AbortController(); const t = setTimeout(() => ac.abort(), ms);
+    try { return await this._json(await fetch(url, Object.assign({signal: ac.signal}, opt))); }
+    catch(e){ if (ac.signal.aborted) throw Object.assign(new Error('Server terlalu lama menjawab'), {code: 'http'}); throw e; }
+    finally { clearTimeout(t); }
   },
   async _json(res){
     if (!res.ok) throw Object.assign(new Error('HTTP ' + res.status), {code: 'http'});
@@ -215,6 +234,9 @@ function setMaster(meta, items){
     if (p.b) add(p.b, 'p');
     if (p.bk) add(p.bk, 'k');
   }
+  // Nol di depan sering hilang (scanner EAN-13 vs barcode karton 14 digit, atau Excel): indeks cadangan tanpa nol.
+  S.byCode0 = new Map();
+  for (const [c, arr] of S.byCode) { if (!/^\d{8,}$/.test(c)) continue; const z = c.replace(/^0+/, ''); S.byCode0.set(z, (S.byCode0.get(z) || []).concat(arr.filter(h => !(S.byCode0.get(z) || []).some(x => x.p === h.p)))); }
 }
 // Master DMS dipisah per sesi: tiap sesi punya stok DMS sendiri, disimpan di cache per sesi.
 const masterKey = sid => K('so-master-' + sid);
@@ -237,6 +259,7 @@ async function syncMaster(force){
     const parsed = parseDmsRows(d.values || [], 'Sheet', MODE === 'hitung');
     const items = parsed.items || [];
     S.masterSid = sid;
+    const cs = curSession(); if (cs && d.master) cs.master = d.master;
     setMaster(d.master, items);
     LS.put(masterKey(sid), {meta: d.master, items});
     renderAll();
@@ -252,6 +275,9 @@ function selectSession(sid){
   if (sid) LS.set(MODE === 'hitung' ? 'so-session-h' : 'so-session', sid);
   const local = sid ? LS.json('so-st-' + sid) : null;
   S.local = local || {items: {}, log: []};
+  if (local && !local.lastChange) {
+    local.lastChange = Object.values(local.items).reduce((t, it) => Math.max(t, Date.parse(it.at) || 0), 0);
+  }
   S.dirty = (sid && LS.json('so-dirty-' + sid)) || {};
   S.plog = (sid && LS.json('so-plog-' + sid)) || [];
   S.ready = !!local;
@@ -268,8 +294,8 @@ function saveLocal(){
 }
 function whyNoCount(){
   const s = curSession();
-  if (!S.deviceName) return 'Isi nama device dulu (ketuk nama di header).';
-  if (!s) return MODE === 'hitung' ? 'Belum ada sesi berjalan. Ketuk tombol muat ulang di kanan atas.' : 'Belum ada sesi. Buat sesi di tab Sesi.';
+  if (!S.deviceName) return 'Isi nama device dulu';
+  if (!s) return MODE === 'hitung' ? 'Belum ada sesi. Hubungi admin.' : 'Belum ada sesi. Buat sesi di tab Sesi.';
   if (s.status === 'closed' || S.blocked[S.sessionId]) return 'Sesi sudah ditutup. ' + (MODE === 'admin' ? 'Buka lagi di tab Sesi.' : 'Minta admin membukanya lagi.');
   if (!S.ready) return 'Hitungan sedang dimuat, coba lagi sebentar.';
   return 'Belum bisa menghitung.';
@@ -291,7 +317,8 @@ async function fetchRekap(){
       // supaya kiriman berikutnya tidak menimpa angka lama.
       const items = {};
       S.remote.filter(r => r[0] === S.deviceId).forEach(r => { if (r[3] || r[4] || r[5]) items[r[2]] = {k: r[3], l: r[4], p: r[5], at: r[6]}; });
-      S.local = {items, log: []}; S.ready = true; saveLocal();
+      const lastChange = S.remote.reduce((t, r) => r[0] === S.deviceId ? Math.max(t, Date.parse(r[6]) || 0) : t, 0);
+      S.local = {items, log: [], lastChange}; S.ready = true; saveLocal();
     }
     renderAll();
   } catch(e){
@@ -319,7 +346,7 @@ async function pushAll(){
   for (const sid of sids) { if (!(await pushSession(sid))) { failed = true; break; } }
   S.pushing = false; renderSync();
   if (S.tab === 'hitung' || S.tab === 'hasil') renderHitungLists();
-  if (failed) schedulePush(15000);
+  if (failed) schedulePush(12000 + Math.random() * 8000);   // acak, supaya banyak HP tidak mencoba ulang serentak
   else if (pendingSids().length) schedulePush(500);
 }
 async function pushSession(sid){
@@ -327,12 +354,34 @@ async function pushSession(sid){
   const local = live ? S.local : (LS.json('so-st-' + sid) || {items: {}});
   const dirty = live ? S.dirty : (LS.json('so-dirty-' + sid) || {});
   const plog = live ? S.plog : (LS.json('so-plog-' + sid) || []);
+  // Antrean versi lama memakai ID acak. Pulihkan waktu penghapusan dari log.
+  for (const sku of Object.keys(dirty)) {
+    if (!(local.items[sku] && local.items[sku].at) && !/^\d{4}-/.test(dirty[sku])) {
+      const last = plog.slice().reverse().find(e => e.sku === sku);
+      dirty[sku] = (last && last.at) || now();
+      LS.put('so-dirty-' + sid, dirty);
+    }
+  }
   const sent = Object.assign({}, dirty);
   const logs = plog.slice(0, 300);
-  const items = Object.keys(sent).map(sku => { const it = local.items[sku] || {}; const w = wireItem(sku, it, (local.isi || {})[baseSku(sku)]); return {sku, k: w.k, l: w.l, p: w.p, at: it.at || now()}; });
+  const items = Object.keys(sent).map(sku => { const it = local.items[sku] || {}; const w = wireItem(sku, it, (local.isi || {})[baseSku(sku)]); return {sku, k: w.k, l: w.l, p: w.p, at: it.at || sent[sku]}; });
   try {
-    await API.post({action: 'push', sesi: sid, device_id: S.deviceId, device_nama: S.deviceName || 'Tanpa nama', items, log: logs, _code: codeFor(sid)});
+    const result = await API.post({action: 'push', sesi: sid, device_id: S.deviceId, device_nama: S.deviceName || 'Tanpa nama', items, log: logs, _code: codeFor(sid)});
     S.online = true; S.pushErr = null;
+    const current = sid === S.sessionId ? S.dirty : LS.json('so-dirty-' + sid) || {};
+    const conflicts = (result.skipped || []).filter(r => current[r.sku] === sent[r.sku]);
+    if (conflicts.length) {
+      const state = sid === S.sessionId ? S.local : LS.json('so-st-' + sid);
+      if (state) {
+        for (const {sku, k, l, p, at} of conflicts) {
+          if (k || l || p) state.items[sku] = {k, l, p, at};
+          else delete state.items[sku];
+          state.lastChange = Math.max(state.lastChange || 0, Date.parse(at));
+        }
+        if (sid !== S.sessionId) LS.put('so-st-' + sid, state);
+      }
+    }
+    if (conflicts.length) showBanner('Sesi ' + sid + ': hitungan terbaru dari Sheet dipakai. Periksa kembali SKU ' + conflicts.map(r => r.sku).join(', '));
     const ids = new Set(logs.map(l => l.id));
     if (sid === S.sessionId) {
       for (const [k, v] of Object.entries(sent)) if (S.dirty[k] === v) delete S.dirty[k];
@@ -373,15 +422,51 @@ function renderSync(){
 }
 function tick(){
   if (document.hidden) return;
+  if (!S.code) return;
+  if (!S.role) reconnect();
   if (pendingSids().length) pushAll();
-  if (S.tab === 'rekap' || !S.online) fetchRekap();
+  if (S.tab === 'rekap' || !S.online || !S.ready) fetchRekap();
+  if (S.role && masterStale()) syncMaster();
+  if (S.role && S.online && ++tickN % 15 === 0) refreshSessions();   // tiap 5 menit: master baru, sesi dibuka atau ditutup
 }
-addEventListener('online', () => { S.online = true; pushAll(); fetchRekap(); });
+let tickN = 0, reconBusy = false;
+function masterStale(){
+  const s = curSession(), v = s && s.master && s.master.version;
+  return !!v && (S.masterSid !== s.id || !S.master.meta || S.master.meta.version !== v);
+}
+// Pembukaan pertama gagal karena sinyal: ulangi di belakang layar tanpa mengganggu isian di layar.
+async function reconnect(){
+  if (reconBusy) return; reconBusy = true;
+  try {
+    const d = await API.get({action: 'init'});
+    if (MODE === 'admin' && d.role !== 'admin') return;
+    S.role = d.role; showBanner(''); applyInit(d); renderAll(); await syncMaster();
+  } catch(e){ if (e.code === 'invalid_code') logout(true); }
+  finally { reconBusy = false; }
+}
+// Link dibuka di dua tab: pakai hitungan terbaru dari penyimpanan, supaya tab lama tidak menimpa tab baru.
+function reloadLocal(){
+  const sid = S.sessionId; if (!sid || LS.failed) return;
+  const l = LS.json('so-st-' + sid); if (!l) return;
+  S.local = l; S.dirty = LS.json('so-dirty-' + sid) || {}; S.plog = LS.json('so-plog-' + sid) || []; S.ready = true;
+}
+addEventListener('storage', e => {
+  if (!S.sessionId || !['so-st-', 'so-dirty-', 'so-plog-'].some(p => e.key === p + S.sessionId)) return;
+  reloadLocal(); if (!S.editing && !S.editingLog) renderAll();
+});
+addEventListener('online', () => { S.online = true; pushAll(); fetchRekap(); tick(); });
 addEventListener('offline', () => { S.online = false; renderSync(); });
-document.addEventListener('visibilitychange', () => { if (!document.hidden && S.code && !$('#appScreen').hidden) { pushAll(); fetchRekap(); } });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && S.code && !$('#appScreen').hidden) { reloadLocal(); pushAll(); fetchRekap(); } });
 
 /* ================= hitung ================= */
-function markDirty(sku){ S.dirty[sku] = rid(); }
+function markDirty(sku){
+  // Waktu perubahan juga disimpan untuk koreksi ke nol dan Undo.
+  const local = S.local;
+  local.lastChange = Math.max(Date.now(), (local.lastChange || 0) + 1);
+  const at = new Date(local.lastChange).toISOString();
+  if (local.items[sku]) local.items[sku].at = at;
+  S.dirty[sku] = at;
+}
 function addLog(e){ const entry = Object.assign({id: rid() + rid(), at: now()}, e); S.local.log.unshift(entry); S.local.log = S.local.log.slice(0, 40); S.plog.push(entry); return entry; }
 function afterChange(){ saveLocal(); schedulePush(); renderHitungLists(); if (S.tab === 'rekap') renderRekap(); }
 S.editingLog = null; S.confirmLog = null;
@@ -436,14 +521,48 @@ function editLog(id, q){
 }
 
 /* ================= scan ================= */
-function lookup(code){ const c = norm(code); return c ? (S.byCode.get(c) || []) : []; }
+// Angka cek (digit terakhir) barcode EAN/UPC/ITF-14. Salah baca kamera hampir selalu gagal di sini.
+function gtinOk(s){
+  if (!/^(\d{8}|\d{12,14})$/.test(s)) return false;
+  let t = 0; for (let i = s.length - 2, w = 3; i >= 0; i--, w = 4 - w) t += +s[i] * w;
+  return (10 - t % 10) % 10 === +s[s.length - 1];
+}
+// Label karton GS1-128 memuat kode barang + tanggal + batch, mis. (01)08999999186470(17)271231(10)L2391. Ambil kode barangnya saja.
+function gs1Gtin(raw){
+  const s = String(raw).trim().replace(/^\][A-Za-z]\d/, '').replace(/^[^\x20-\x7e]+/, '');
+  const m = s.match(/\(0[12]\)\s*(\d{14})/) || s.match(/^0[12](\d{14})(?=$|\D|\d{2})/);
+  return m && gtinOk(m[1]) ? m[1] : null;
+}
+// Kode barang dari hasil kamera, atau null kalau itu kode batch, pallet, atau salah baca.
+function productCode(raw){
+  const s = norm(gs1Gtin(raw) || raw);
+  return lookup(s).length || gtinOk(s) ? s : null;
+}
+function lookup(code){ const c = norm(code); if (!c) return [];
+  return S.byCode.get(c) || (/^\d{8,}$/.test(c) && S.byCode0 && S.byCode0.get(c.replace(/^0+/, ''))) || []; }
+// Satu barcode sering dipakai beberapa SKU di DMS (SKU lama dan baru). Yang ditawarkan hanya SKU yang stoknya ada,
+// supaya hitungan tidak masuk ke SKU kembar tanpa stok dan jadi lebih/kurang palsu. Jumlah stok tidak pernah tampil.
+function pickStocked(hits){
+  const inS = hits.filter(h => h.p.a);
+  if (inS.length) return {use: inS, rest: hits.filter(h => !h.p.a)};
+  const tw = [];
+  hits.forEach(h => stockTwins(h.p).forEach(p => {
+    if (h.u === 'k' && p.k !== h.p.k) return;   // karton dengan isi berbeda bukan karton yang sama
+    if (!tw.some(x => x.p === p)) tw.push({p, u: h.u});
+  }));
+  return tw.length ? {use: tw, rest: hits} : {use: hits, rest: []};
+}
+function stockTwins(p){ return p.b && p.a === 0 ? (S.byCode.get(norm(p.b)) || []).map(h => h.p).filter(x => x !== p && x.a && norm(x.b) === norm(p.b)) : []; }
 function suggestions(q){
   const c = norm(q); if (c.length < 2) return [];
-  const out = [];
+  const out = [], kosong = [];
   for (const p of S.master.items) {
-    if (norm(p.s).includes(c) || (p.b && norm(p.b).startsWith(c)) || norm(p.n).includes(c)) { out.push(p); if (out.length >= 6) break; }
+    if (norm(p.s).includes(c) || (p.b && norm(p.b).startsWith(c)) || norm(p.n).includes(c)) {
+      if (p.a !== 0) { out.push(p); if (out.length >= 6) break; }
+      else if (kosong.length < 6 && !stockTwins(p).length) kosong.push(p);
+    }
   }
-  return out;
+  return out.concat(kosong).slice(0, 6);   // yang berstok selalu di atas
 }
 // Penanda stok DMS di daftar pilihan: ikon saja untuk penghitung, ikon + jumlah untuk admin.
 function stockIcon(p){
@@ -459,38 +578,62 @@ function renderSuggest(list, units){
   box.innerHTML = list.map((p, i) => `<button type="button" data-sku="${esc(p.s)}"${units && units[i] ? ' data-u="' + units[i] + '"' : ''}><span class="mono">${esc(p.s)}</span><span class="sg-n">${esc(p.n)}${stockTag(p)}</span>${stockIcon(p)}</button>`).join('');
   box.hidden = false;
 }
+// Jumlah sudah diketik tapi belum ditambahkan: jangan buka barang lain, hitungannya akan hilang tanpa terasa.
+function unsavedCard(){
+  if (!S.current) return false;
+  const q = readQty(), auto = S.current.autoK && q.k === 1 && !q.l && !q.p;
+  if (!(q.k || q.l || q.p) || auto) return false;
+  const t = 'Jumlah untuk ' + S.current.code + ' belum ditambahkan. Tekan "Tambah hitungan", atau tutup kartunya, lalu scan lagi.';
+  scanMsg(t); toast('Hitungan ' + S.current.code + ' belum ditambahkan'); return true;
+}
+// Jalan keluar kalau barang fisiknya memang bukan SKU yang ditawarkan.
+function offerRest(rest){
+  if (!rest.length) return;
+  const m = $('#scanMsg'), b = document.createElement('button');
+  b.type = 'button'; b.className = 'lnk'; b.id = 'restBtn'; b.textContent = 'Barang tidak cocok? Lihat ' + rest.length + ' SKU lain';
+  b.addEventListener('click', () => { closeCard(); scanMsg('SKU lain, tidak ada stok di DMS'); renderSuggest(rest.map(h => h.p), rest.map(h => h.u)); });
+  if (m.textContent) m.append(' '); m.append(b); m.hidden = false;
+}
 function scanMsg(msg){ const m = $('#scanMsg'); m.textContent = msg || ''; m.hidden = !msg; }
 
 // Dipakai input manual/scanner dan kamera. Mengembalikan teks singkat untuk ditampilkan.
 function handleCode(code, fromCam){
   code = String(code || '').trim(); if (!code) return '';
+  code = gs1Gtin(code) || code;
   renderSuggest([]); scanMsg('');
-  const hits = lookup(code);
+  if (unsavedCard()) { if (fromCam) closeCam(); return ''; }
+  closeCard();   // kartu barang sebelumnya tidak boleh tetap terbuka di bawah daftar pilihan
+  const all = lookup(code), {use: hits, rest} = pickStocked(all);
+  const isiBeda = new Set(all.concat(hits).map(h => h.p.k)).size > 1;
   if (hits.length > 1) {
     if (fromCam) closeCam();
     $('#scanInput').value = code;
     renderSuggest(hits.map(h => h.p), hits.map(h => h.u));
-    scanMsg('Kode ini dipakai ' + hits.length + ' SKU. Pilih salah satu.' + (hits.some(h => h.p.a != null) ? ' Ikon centang hijau = ada stok di DMS.' : ''));
+    scanMsg(hits.some(h => h.p.a) ? 'Ada ' + hits.length + ' SKU berstok. Pilih yang sama dengan barang.'
+      : 'Ada ' + hits.length + ' SKU. Pilih yang sama dengan barang.');
+    offerRest(rest);
     return '';
   }
   const hit = hits[0];
   if (hit) {
-    if (S.quickOn && canCount() && S.quickCond) {
-      const unit = hit.u === 'k' ? 'k' : S.quickUnit;
-      if (unit === 'k' && !(hit.p.k > 0)) { if (fromCam) closeCam(); openCard(hit.p, code); scanMsg('Isi karton belum ada di data DMS. Masukkan lusin/pcs.'); return 'Isi karton kosong'; }
+    const unit = hit.u === 'k' ? 'k' : S.quickUnit;
+    if (S.quickOn && canCount() && S.quickCond && !(unit === 'k' && isiBeda)) {
+      if (unit === 'k' && !(hit.p.k > 0)) { if (fromCam) closeCam(); openCard(hit.p, code); scanMsg('Isi karton belum ada. Hitung dalam lusin atau pcs.'); return 'Isi karton kosong'; }
       addCount(hit.p, code, {[unit]: 1}, S.quickCond); closeCard();
       const it = S.local.items[keyOf(hit.p.s, S.quickCond === 'b')];
       return '<b>+1 ' + ({k:'karton', l:'lusin', p:'pcs'})[unit] + (S.quickCond === 'b' ? ' Bad Stock' : ' Good Stock') + '</b> ' + esc(hit.p.n) + ' · total device ini ' + esc(fmtFull(it));
     }
     if (fromCam) closeCam();
-    openCard(hit.p, code, hit.u); return '';
+    openCard(hit.p, code, hit.u);
+    if (isiBeda && hit.p.k > 0) scanMsg('Cek isi karton: harus ' + fmt(hit.p.k) + ' pcs. Kalau beda, hitung dalam lusin atau pcs.');
+    offerRest(rest); return '';
   }
   if (fromCam) closeCam();
   const sug = suggestions(code);
   if (sug.length === 1) { openCard(sug[0], code); return ''; }
-  if (sug.length > 1) { $('#scanInput').value = code; renderSuggest(sug); scanMsg('Beberapa barang cocok. Pilih salah satu.'); return ''; }
+  if (sug.length > 1) { $('#scanInput').value = code; renderSuggest(sug); scanMsg('Pilih barang yang cocok'); return ''; }
   openCard(null, code);
-  scanMsg('Kode "' + code + '" tidak ada di stok DMS. Tetap bisa dicatat, akan muncul sebagai "Di luar DMS" di Rekap.');
+  scanMsg('Kode "' + code + '" tidak ada di DMS. Tetap bisa dicatat.');
   return '';
 }
 function handleScan(){ const inp = $('#scanInput'); const v = inp.value; inp.value = ''; handleCode(v, false); if (S.quickOn) inp.focus(); }
@@ -499,7 +642,10 @@ function openCard(prod, code, unitHint){
   S.current = {prod, code: prod ? prod.s : norm(code), cond: null};
   document.querySelectorAll('#condSeg button').forEach(b => b.setAttribute('aria-pressed', 'false'));
   $('#prodCard').hidden = false;
-  $('#pcSku').textContent = prod ? prod.s + (prod.b ? '  ·  ' + prod.b : '') : norm(code);
+  // Tampilkan angka yang di-scan, supaya bisa langsung dicocokkan dengan yang tercetak di barang atau karton.
+  const sc = norm(code), z = x => norm(x).replace(/^0+/, ''), isK = !!(prod && prod.bk && z(prod.bk) === z(sc)), isP = !!(prod && !isK && prod.b && z(prod.b) === z(sc));
+  $('#pcSku').textContent = prod ? prod.s + (isK ? '  ·  ' + prod.bk : prod.b ? '  ·  ' + prod.b : '') : norm(code);
+  const mt = $('#pcMatch'); mt.hidden = !(isK || isP); mt.textContent = isK ? 'Barcode karton cocok' : 'Barcode barang cocok';
   $('#pcName').innerHTML = prod ? esc(prod.n) : '<span class="unknown-tag">Tidak ada di DMS</span>';
   $('#pcMeta').textContent = prod ? (prod.k > 0 ? '1 karton = ' + fmt(prod.k) + ' pcs' : 'Isi karton belum diisi di DMS') : 'Barang belum terdaftar di DMS';
   const isi = prod && prod.k > 0 ? prod.k : isiOf(S.current.code);
@@ -508,8 +654,8 @@ function openCard(prod, code, unitHint){
   ['#qK', '#qL', '#qP', '#qI'].forEach(s => $(s).value = '');
   if (!(prod && prod.k > 0) && isi > 0) $('#qI').value = isi;
   if (unitHint === 'k') {
-    if (prod && prod.k > 0) { $('#qK').value = 1; scanMsg('Barcode karton: 1 Karton terisi otomatis. Ubah kalau jumlahnya lain.'); }
-    else scanMsg('Barcode karton, tapi isi per karton belum ada. Isi dulu "Isi per karton".');
+    if (prod && prod.k > 0) { $('#qK').value = 1; S.current.autoK = true; mt.textContent += ' · terisi 1 karton'; }
+    else scanMsg('Isi per karton belum ada, isi dulu');
   }
   $('#pcMine').textContent = mineText(isi);
   updatePreview();
@@ -535,11 +681,11 @@ function updatePreview(){
   const wrap = $('#qIWrap'); wrap.classList.toggle('need', need);
   const t = toPcs({k: q.k, l: q.l, p: q.p}, isi);
   const pv = $('#pcPreview');
-  if (need) { pv.innerHTML = '<span class="neg">Isi per karton wajib diisi kalau mengisi Karton</span>'; }
+  if (need) { pv.innerHTML = '<span class="neg">Isi per karton dulu</span>'; }
   else if (!t) { pv.textContent = 'Masukkan jumlah'; }
-  else { const n = normQ(q, isi); pv.innerHTML = 'Tercatat <b>' + esc(fmtFull(n)) + '</b> (' + fmt(t) + ' pcs)'; }
+  else { const n = normQ(q, isi); pv.innerHTML = '<b>' + esc(fmtFull(n)) + '</b> (' + fmt(t) + ' pcs)'; }
   btn.disabled = !canCount() || need || !t || !S.current.cond;
-  if (!S.current.cond && t && !need) pv.innerHTML += ' · <span class="neg">Pilih kondisi stok dulu</span>';
+  if (!S.current.cond && t && !need) pv.innerHTML += ' · <span class="neg">Pilih kondisi stok</span>';
 }
 function submitCard(){
   if (!S.current) return;
@@ -552,40 +698,95 @@ const CAM_FORMATS = ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39',
 function camMsg(html){ $('#camMsg').innerHTML = html; }
 async function openCam(){
   if (!canCount()) { toast(whyNoCount()); return; }
-  $('#camModal').hidden = false; Cam.active = true; Cam.last = '';
-  camMsg(S.quickOn ? 'Mode scan terus: tiap barcode langsung ditambah. Tekan <b>Tutup</b> kalau selesai.' : 'Arahkan kamera ke barcode.');
+  $('#camModal').hidden = false; Cam.active = true; Cam.last = ''; Cam.seen = ''; Cam.seenN = 0; Cam.hint = '';
+  camMsg(S.quickOn ? 'Tiap scan langsung +1. Barang sama: jauhkan 3 detik, scan lagi.' : 'Taruh barcode di dalam kotak');
   const video = $('#camVideo');
-  if ('BarcodeDetector' in window) {
+  let detect = null;
+  try { detect = NATIVE_SCAN ? await nativeDetector() : await zxingDetector(); } catch(e){ console.warn('Pembaca barcode utama gagal:', e); }
+  if (!Cam.active) return;
+  if (detect) {
     try {
-      let formats = CAM_FORMATS;
-      try { const sup = await BarcodeDetector.getSupportedFormats(); formats = CAM_FORMATS.filter(f => sup.includes(f)); } catch(e){}
-      const det = new BarcodeDetector({formats});
-      Cam.stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: 'environment'}, audio: false});
+      Cam.stream = await navigator.mediaDevices.getUserMedia({video: NATIVE_SCAN ? {facingMode: 'environment'} : {facingMode: 'environment', width: {ideal: 1920}, height: {ideal: 1080}}, audio: false});
       if (!Cam.active) return stopStream();
       video.hidden = false; video.srcObject = Cam.stream; await video.play();
       const loop = async () => {
         if (!Cam.active) return;
-        try { const r = await det.detect(video); if (r.length) onCamCode((r.find(x => lookup(x.rawValue).length) || r[0]).rawValue); } catch(e){}
-        Cam.timer = setTimeout(loop, 150);
+        try { const r = await detect(video); if (Cam.active) pickFrame(r, video); } catch(e){}
+        if (Cam.active) Cam.timer = setTimeout(loop, 150);
       };
       loop(); return;
-    } catch(e){ stopStream(); if (e && e.name === 'NotAllowedError') { camMsg('Izin kamera ditolak. Izinkan kamera di pengaturan browser.'); return; } }
+    } catch(e){
+      stopStream();
+      if (e && e.name === 'NotAllowedError') { camMsg('Izin kamera ditolak. ' + (IS_IOS ? 'Di iPhone: Pengaturan > Aplikasi > Safari (atau Chrome) > Kamera > Izinkan, lalu buka ulang link ini di Safari.' : 'Izinkan kamera di pengaturan browser.')); return; }
+    }
   }
   try {
     video.hidden = true; $('.cam-wrap').classList.add('h5');
     if (!window.Html5Qrcode) await loadScript('https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js');
     if (!Cam.active) return;
-    Cam.h5 = new window.Html5Qrcode('camFallback');
-    await Cam.h5.start({facingMode: 'environment'}, {fps: 10, qrbox: (w, h) => ({width: Math.floor(w * 0.85), height: Math.floor(Math.min(h, w) * 0.4)}), formatsToSupport: h5Formats()}, txt => onCamCode(txt), () => {});
+    Cam.h5 = new window.Html5Qrcode('camFallback', {formatsToSupport: h5Formats(), verbose: false});
+    await Cam.h5.start({facingMode: 'environment'}, {fps: 10, qrbox: (w, h) => ({width: Math.floor(w * 0.85), height: Math.floor(Math.min(h, w) * 0.4)})}, txt => { const c = productCode(txt); if (c) onCamCode(c); }, () => {});
   } catch(e){ camMsg('Kamera tidak bisa dibuka: ' + esc(e.message || e) + '. Pakai scanner atau ketik SKU.'); }
 }
+// Android/Chrome punya pembaca barcode bawaan. iPhone (Safari maupun Chrome) tidak, jadi memakai ZXing dari situs ini.
+const IS_IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+const NATIVE_SCAN = 'BarcodeDetector' in window && !IS_IOS;
+async function nativeDetector(){
+  let formats = CAM_FORMATS;
+  try { const sup = await BarcodeDetector.getSupportedFormats(); formats = CAM_FORMATS.filter(f => sup.includes(f)); } catch(e){}
+  const det = new BarcodeDetector({formats});
+  return async video => (await det.detect(video)).map(x => ({raw: x.rawValue, x: x.boundingBox.x + x.boundingBox.width / 2, y: x.boundingBox.y + x.boundingBox.height / 2}));
+}
+let zxLoad = null;
+function loadZxing(){
+  const base = window.APP_CONFIG && window.APP_CONFIG.EMBEDDED ? 'https://titofeanto.github.io/stok-opname/assets/' : 'assets/';
+  if (!zxLoad) zxLoad = (async () => {
+    if (!window.ZXingWASM) await loadScript(base + 'zxing.js?v=1');
+    await window.ZXingWASM.prepareZXingModule({overrides: {locateFile: f => new URL(base + f, document.baseURI).href}, fireImmediately: true});
+  })().catch(e => { zxLoad = null; throw e; });   // gagal karena sinyal: coba lagi saat kamera dibuka berikutnya
+  return zxLoad;
+}
+async function zxingDetector(){
+  await loadZxing();
+  const cv = document.createElement('canvas'), cx = cv.getContext('2d', {willReadFrequently: true});
+  let n = 0;
+  return async video => {
+    const w = video.videoWidth, h = video.videoHeight; if (!w || !h) return [];
+    // bergantian: potongan tengah (lebih tajam) dan seluruh gambar
+    const part = n++ % 2 ? 1 : 0.6, sw = Math.round(w * part), sh = Math.round(h * part), k = Math.min(1, 1280 / Math.max(sw, sh));
+    cv.width = Math.round(sw * k); cv.height = Math.round(sh * k);
+    cx.drawImage(video, (w - sw) / 2, (h - sh) / 2, sw, sh, 0, 0, cv.width, cv.height);
+    const r = await window.ZXingWASM.readBarcodes(cx.getImageData(0, 0, cv.width, cv.height), {formats: ['EAN-13', 'EAN-8', 'UPC-A', 'UPC-E', 'Code128', 'Code39', 'ITF'], tryHarder: true, tryRotate: true, maxNumberOfSymbols: 4});
+    return r.filter(x => x.isValid && x.text).map(x => {
+      const q = x.position, mid = a => (q.topLeft[a] + q.topRight[a] + q.bottomLeft[a] + q.bottomRight[a]) / 4;
+      return {raw: x.text, x: mid('x') / k + (w - sw) / 2, y: mid('y') / k + (h - sh) / 2};
+    });
+  };
+}
+// Satu bacaan kamera. Hanya barcode di dalam kotak bidik yang dipakai (bukan barcode barang sebelah), diambil yang paling
+// tengah, dan harus terbaca sama berturut-turut: 2 kali kalau ada di DMS, 5 kali kalau tidak ada.
+function pickFrame(found, video){
+  const W = video.videoWidth, H = video.videoHeight, cw = video.clientWidth || 4, ch = video.clientHeight || 3, k = Math.max(cw / W, ch / H);
+  const all = found.map(f => ({raw: f.raw, dx: Math.abs((f.x - W / 2) * k / cw), dy: Math.abs((f.y - H / 2) * k / ch)}));
+  const box = all.filter(f => f.dx < 0.4 && f.dy < 0.2).sort((a, b) => (a.dx + a.dy) - (b.dx + b.dy));
+  const hit = box.map(f => productCode(f.raw)).find(Boolean);
+  if (!hit) {
+    Cam.seenN = 0; Cam.seen = '';
+    if (all.length) camHint(box.length ? 'Bukan kode barang. Coba barcode lain di karton.' : 'Taruh satu barcode di dalam kotak');
+    return;
+  }
+  Cam.seenN = hit === Cam.seen ? Cam.seenN + 1 : 1; Cam.seen = hit;
+  if (Cam.seenN >= (lookup(hit).length ? 2 : 5)) { Cam.hint = ''; onCamCode(hit); }
+}
+function camHint(t){ if (Cam.hint !== t) { Cam.hint = t; camMsg(esc(t)); } }
 function h5Formats(){
   const F = window.Html5QrcodeSupportedFormats; if (!F) return undefined;
   return ['EAN_13', 'EAN_8', 'UPC_A', 'UPC_E', 'CODE_128', 'CODE_39', 'ITF'].map(k => F[k]).filter(v => v != null);
 }
 function onCamCode(code){
   const t = Date.now();
-  if (code === Cam.last && t - Cam.lastAt < 2500) return;
+  // Barcode yang terus terlihat dihitung sekali; dihitung lagi setelah hilang dari kamera minimal 2,5 detik.
+  if (code === Cam.last && t - Cam.lastAt < 2500) { Cam.lastAt = t; return; }
   Cam.last = code; Cam.lastAt = t;
   if (navigator.vibrate) navigator.vibrate(60);
   const msg = handleCode(code, true);
@@ -617,12 +818,12 @@ function renderHeader(){
 }
 function renderHitung(){
   const s = curSession(); let html = '';
-  if (!S.deviceName) html = `<div class="callout"><span>Beri nama device ini dulu, supaya hitungannya bisa ditandai.</span><button class="btn primary" type="button" data-go="sesi">Atur nama device</button></div>`;
-  else if (!s && MODE === 'hitung') html = `<div class="callout"><span>Belum ada sesi yang berjalan. Minta admin membuat sesi, lalu ketuk tombol muat ulang di kanan atas.</span></div>`;
-  else if (!s) html = `<div class="callout"><span>Belum ada sesi opname. Buat sesi dulu, lalu semua device pilih sesi yang sama.</span><button class="btn primary" type="button" data-go="sesi">Buat sesi</button></div>`;
-  else if (s.status === 'closed') html = `<div class="callout"><span><b>${esc(s.name)}</b> sudah ditutup. Buka lagi di tab Sesi untuk menambah hitungan.</span></div>`;
-  else if (!S.ready) html = `<div class="callout"><span>Memuat hitungan device ini dari Google Sheet… Perlu online sekali untuk sesi ini.</span></div>`;
-  else if (!S.master.items.length) html = `<div class="callout"><span>Data barang belum ada. Scan tetap tercatat, tapi nama barang dan isi karton belum dikenali.</span>${MODE === 'admin' ? '<button class="btn" type="button" data-go="dms">Import stok DMS</button>' : ''}</div>`;
+  if (!S.deviceName) html = `<div class="callout"><span>Beri nama HP ini dulu</span><button class="btn primary" type="button" data-go="sesi">Atur nama device</button></div>`;
+  else if (!s && MODE === 'hitung') html = `<div class="callout"><span>Belum ada sesi. Hubungi admin, lalu muat ulang.</span></div>`;
+  else if (!s) html = `<div class="callout"><span>Belum ada sesi</span><button class="btn primary" type="button" data-go="sesi">Buat sesi</button></div>`;
+  else if (s.status === 'closed') html = `<div class="callout"><span><b>${esc(s.name)}</b> sudah ditutup. ${MODE === 'admin' ? 'Buka lagi di tab Sesi.' : 'Hubungi admin.'}</span></div>`;
+  else if (!S.ready) html = `<div class="callout"><span>Memuat data… Perlu internet sekali.</span></div>`;
+  else if (!S.master.items.length) html = `<div class="callout"><span>Data barang belum ada. Scan tetap tercatat tanpa nama.</span>${MODE === 'admin' ? '<button class="btn" type="button" data-go="dms">Import stok DMS</button>' : ''}</div>`;
   $('#hitungNotice').innerHTML = html;
   const ok = canCount();
   ['#scanInput', '#scanBtn'].forEach(x => { $(x).disabled = !ok; });
@@ -666,7 +867,20 @@ function renderTb(pfx, st, all, shown, unit){
 }
 const noHit = (pfx, st) => 'Tidak ada hasil' + (st.q ? ' untuk "' + esc(st.q) + '"' : ' dengan filter ini') + '. <button type="button" class="lnk" data-reset="' + pfx + '">Hapus pencarian dan filter</button>';
 
+// Form koreksi yang sedang diisi. Daftar digambar ulang setiap kiriman ke server selesai; tanpa ini
+// angka yang baru diketik kembali ke angka lama dan yang tersimpan adalah angka lama.
+function editForm(){
+  const b = document.querySelector('#myList [data-save], #logList [data-lsave]'); if (!b) return null;
+  return {key: b.dataset.save || b.dataset.lsave, els: ['e-k', 'e-l', 'e-p', 'le-k', 'le-l', 'le-p'].map(id => document.getElementById(id)).filter(Boolean)};
+}
 function renderHitungLists(){
+  const f = editForm(), act = document.activeElement;
+  const old = f && {key: f.key, vals: f.els.map(el => [el.id, el.value, el === act, el.selectionStart, el.selectionEnd])};
+  drawHitungLists();
+  const n = old && editForm(); if (!n || n.key !== old.key) return;
+  old.vals.forEach(([id, v, foc, a, b]) => { const el = document.getElementById(id); if (!el) return; el.value = v; if (foc) { el.focus({preventScroll: true}); el.setSelectionRange(a, b); } });
+}
+function drawHitungLists(){
   const local = S.local || {items: {}, log: []};
   const logAll = local.log.filter(e => e.aksi === 'tambah');
   const recent = new Set(logAll.slice(0, 5).map(e => e.id));
@@ -677,16 +891,16 @@ function renderHitungLists(){
   if (lhidden) lview = lview.slice(0, 12);
   renderTb('log', S.qLog, lrows, lview.length + lhidden, 'scan');
   const more = $('#logMore'); more.hidden = !lhidden; more.textContent = 'Tampilkan semua (' + fmt(lrows.length) + ')';
-  $('#logList').innerHTML = !lrows.length ? '<li class="empty">Belum ada scan. Scan barcode atau ketik kode SKU atau nama barang di kolom atas untuk mulai.</li>'
+  $('#logList').innerHTML = !lrows.length ? '<li class="empty">Belum ada scan</li>'
     : !lview.length ? '<li class="empty">' + noHit('log', S.qLog) + '</li>'
     : lview.map(r => {
     const e = r.e, p = r.p, isi = isiOf(e.sku);
     const nm = esc(p ? p.n : '(tidak ada di DMS)');
     if (S.editingLog === e.id) return `<li class="log-edit">${stIco(e.sku)}<div class="it-i"><div class="sk">${skuHtml(e.sku)}</div><div class="nm">${nm}</div></div><span></span>
         <div class="le-in">
-          <div><label for="le-k">Karton</label><input type="text" id="le-k" inputmode="numeric" maxlength="6" autocomplete="off" value="${e.k || 0}" ${isi > 0 ? '' : 'disabled'}></div>
-          <div><label for="le-l">Lusin</label><input type="text" id="le-l" inputmode="numeric" maxlength="6" autocomplete="off" value="${e.l || 0}"></div>
-          <div><label for="le-p">Pcs</label><input type="text" id="le-p" inputmode="numeric" maxlength="6" autocomplete="off" value="${e.p || 0}"></div></div>
+          <div><label for="le-k">Karton</label><input type="text" id="le-k" inputmode="numeric" maxlength="20" autocomplete="off" value="${e.k || 0}" ${isi > 0 ? '' : 'disabled'}></div>
+          <div><label for="le-l">Lusin</label><input type="text" id="le-l" inputmode="numeric" maxlength="20" autocomplete="off" value="${e.l || 0}"></div>
+          <div><label for="le-p">Pcs</label><input type="text" id="le-p" inputmode="numeric" maxlength="20" autocomplete="off" value="${e.p || 0}"></div></div>
         <div class="le-act"><button class="btn sm primary" type="button" data-lsave="${esc(e.id)}">Simpan</button><button class="btn sm" type="button" data-lcancel="1">Tutup</button></div></li>`;
     if (S.confirmLog === e.id) return `<li class="log-edit">${stIco(e.sku)}<div class="it-i"><div class="sk">${skuHtml(e.sku)}</div><div class="nm">${nm}</div></div><span></span>
         <div class="confirm"><span>Batalkan scan +${esc(fmtFull(e))}?</span><button class="btn sm danger" type="button" data-undoyes="${esc(e.id)}">Ya, batalkan</button><button class="btn sm" type="button" data-lcancel="1">Tidak</button></div></li>`;
@@ -707,9 +921,9 @@ function renderHitungLists(){
   const rows = mview.map(({sku, it, p, isi, t, n}) => {
     let extra = '';
     if (S.editing === sku) extra = `<div class="edit">
-        <div><label for="e-k">Karton</label><input type="text" id="e-k" inputmode="numeric" maxlength="6" autocomplete="off" value="${n.k}" ${isi > 0 ? '' : 'disabled'}></div>
-        <div><label for="e-l">Lusin</label><input type="text" id="e-l" inputmode="numeric" maxlength="6" autocomplete="off" value="${n.l}"></div>
-        <div><label for="e-p">Pcs</label><input type="text" id="e-p" inputmode="numeric" maxlength="6" autocomplete="off" value="${n.p}"></div>
+        <div><label for="e-k">Karton</label><input type="text" id="e-k" inputmode="numeric" maxlength="20" autocomplete="off" value="${n.k}" ${isi > 0 ? '' : 'disabled'}></div>
+        <div><label for="e-l">Lusin</label><input type="text" id="e-l" inputmode="numeric" maxlength="20" autocomplete="off" value="${n.l}"></div>
+        <div><label for="e-p">Pcs</label><input type="text" id="e-p" inputmode="numeric" maxlength="20" autocomplete="off" value="${n.p}"></div>
         <button class="btn sm primary" type="button" data-save="${esc(sku)}">Simpan</button>
         <button class="btn sm" type="button" data-cancel="1">Batal</button></div>`;
     else if (S.confirmDel === sku) extra = `<div class="confirm"><span>Hapus semua hitungan ${esc(sku)} dari device ini?</span><button class="btn sm danger" type="button" data-delyes="${esc(sku)}">Ya, hapus</button><button class="btn sm" type="button" data-cancel="1">Batal</button></div>`;
@@ -717,7 +931,7 @@ function renderHitungLists(){
     const acts = can && !busy ? `<div class="it-a">${IB.edit('data-edit="' + esc(sku) + '"', 'Koreksi')}${IB.del('data-del="' + esc(sku) + '"', 'Hapus')}</div>` : '<span></span>';
     return `<div class="mi">${stIco(sku)}<div class="it-i"><div class="nm">${esc(p ? p.n : '(tidak ada di DMS)')}</div><div class="sk">${skuHtml(sku)} · ${fmt(t)} pcs</div><div class="it-q"><span>${esc(fmtFull(n))}</span>${tagsFor(!!S.dirty[sku], it.cor)}</div></div>${acts}${extra}</div>`;
   });
-  $('#myList').innerHTML = !mrows.length ? '<div class="empty">Belum ada barang yang dihitung dari device ini. Setiap barang yang Anda tambahkan muncul di sini dan bisa dikoreksi.</div>'
+  $('#myList').innerHTML = !mrows.length ? '<div class="empty">Belum ada hitungan</div>'
     : !rows.length ? '<div class="empty">' + noHit('my', S.qMy) + '</div>' : rows.join('');
   const nSku = new Set(entries.map(([k]) => baseSku(k))).size;
   $('#heroDone').textContent = fmt(nSku);
@@ -821,10 +1035,10 @@ function renderRekap(){
   const seg = (n, k) => '<i class="' + (k || '') + '" style="width:' + pc(n).toFixed(1) + '%"></i>';
   const sel = c.kurang + c.lebih;
   $('#tiles').innerHTML =
-    tile('t-prog', 'Dihitung', rp(counted), fmt(counted), 'dari ' + fmt(dmsN) + ' SKU', seg(counted), 'Hitung <b>' + fmt(sm.cnt) + '</b> dari <b>' + fmt(sm.dms) + '</b> pcs stok DMS')
-    + tile('t-ok', 'Sesuai', rp(c.sesuai), fmt(c.sesuai), 'SKU', seg(c.sesuai), '<b>' + fmt(sm.sesuai) + '</b> pcs cocok dengan DMS')
+    tile('t-prog', 'Dihitung', rp(counted), fmt(counted), 'dari ' + fmt(dmsN) + ' SKU', seg(counted), '<b>' + fmt(sm.cnt) + '</b> dari ' + fmt(sm.dms) + ' pcs')
+    + tile('t-ok', 'Sesuai', rp(c.sesuai), fmt(c.sesuai), 'SKU', seg(c.sesuai), '<b>' + fmt(sm.sesuai) + '</b> pcs')
     + tile('t-sel', 'Selisih', rp(sel), fmt(sel), 'SKU', seg(c.kurang, 'neg') + seg(c.lebih, 'pos'), '<span class="neg">' + fmt(c.kurang) + ' kurang · ' + fmt(minus) + ' pcs</span><br><span class="pos">' + fmt(c.lebih) + ' lebih · +' + fmt(plus) + ' pcs</span>')
-    + tile('t-wait', 'Belum dihitung', rp(c.belum), fmt(c.belum), 'SKU', seg(c.belum), '<b>' + fmt(sm.belum) + '</b> pcs stok belum dihitung' + (c.luar ? '<br><span class="warnt">' + fmt(c.luar) + ' SKU di luar DMS · ' + fmt(sm.luar) + ' pcs</span>' : ''));
+    + tile('t-wait', 'Belum dihitung', rp(c.belum), fmt(c.belum), 'SKU', seg(c.belum), '<b>' + fmt(sm.belum) + '</b> pcs' + (c.luar ? '<br><span class="warnt">' + fmt(c.luar) + ' SKU di luar DMS · ' + fmt(sm.luar) + ' pcs</span>' : ''));
 
   // daftar device: terbaru dulu, ringkasan status berfungsi sebagai filter, hanya 4 teratas kecuali dibuka
   $('#devCnt').textContent = devs.length ? devs.length + ' device' : '';
@@ -854,7 +1068,7 @@ function renderRekap(){
       <div class="m">${fmt(new Set(Object.keys(d.items).map(baseSku)).size)} SKU · ${fmt(x.t)} pcs</div></div>
       <div class="dv-s"><span class="stp"><i></i>${stTxt}</span><span class="m">${esc(ago(d.updatedAt))}${d.updatedAt ? ' · ' + esc(fmtTime(d.updatedAt)) : ''}</span></div></div>`;
   };
-  $('#devList').innerHTML = !dsAll.length ? '<div class="empty">Belum ada device yang menghitung di sesi ini. Salin link penghitung di tab Sesi dan bagikan ke tim gudang.</div>'
+  $('#devList').innerHTML = !dsAll.length ? '<div class="empty">Belum ada yang menghitung. Bagikan link dari tab Sesi.</div>'
     : !dShown.length ? '<div class="empty">Tidak ada device yang cocok. <button type="button" class="lnk" id="devReset">Hapus pencarian dan filter</button></div>'
     : dShown.map(devCard).join('');
 
@@ -880,7 +1094,7 @@ function renderRekap(){
 
   const shown = list.slice(0, S.rkLimit);
   $('#rkMeta').textContent = list.length === rows.length ? fmt(rows.length) + ' SKU' : fmt(list.length) + ' dari ' + fmt(rows.length) + ' SKU';
-  $('#rkList').innerHTML = shown.length ? shown.map(r => rekapCard(r, devs)).join('') : '<div class="empty">Tidak ada barang dengan status ini. Pilih filter lain atau kosongkan pencarian.</div>';
+  $('#rkList').innerHTML = shown.length ? shown.map(r => rekapCard(r, devs)).join('') : '<div class="empty">Tidak ada barang</div>';
   $('#rkMore').hidden = list.length <= S.rkLimit;
   $('#rkMore').textContent = 'Tampilkan lebih banyak (' + fmt(list.length - S.rkLimit) + ' lagi)';
 }
@@ -913,16 +1127,24 @@ async function exportRekap(){
   const dev = [['Device', 'SKU', 'Kondisi', 'Karton', 'Lusin', 'Pcs', 'Total (pcs)']];
   devs.forEach(d => Object.entries(d.items).forEach(([sku, it]) => { const p = productFor(sku); dev.push([d.name, baseSku(sku), isBad(sku) ? 'Bad Stock' : 'Good Stock', it.k || 0, it.l || 0, it.p || 0, toPcs(it, p ? p.k : 0)]); }));
   const name = 'stok-opname-' + (s ? s.name : 'sesi').replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-').toLowerCase() + '.xlsx';
-  await saveXlsx(name, [['Rekap', aoa, [16, 16, 36, 10]], ['Per Device', dev, [18, 16, 12, 8, 8, 8, 12]]]);
+  // Barcode yang dipakai beberapa SKU: jumlah hitung vs jumlah DMS per barcode, supaya tidak perlu mapping manual.
+  const grp = new Map(); rows.forEach(r => { const b = norm(r.b); if (b && r.inDms) { if (!grp.has(b)) grp.set(b, []); grp.get(b).push(r); } });
+  const bc = [['Barcode', 'SKU berstok atau dihitung', 'Nama', 'Total Hitung Good (pcs)', 'Total Stok DMS (pcs)', 'Selisih per Barcode (pcs)', 'Status per Barcode', 'Rincian per SKU (hitung / DMS)']];
+  for (const [b, g] of grp) {
+    const v = g.filter(r => r.dms || r.has); if (v.length < 2) continue;
+    const h = v.reduce((x, r) => x + r.counted, 0), d = v.reduce((x, r) => x + r.dms, 0);
+    bc.push([b, v.map(r => r.sku).join(', '), v[0].name, h, d, h - d, !v.some(r => r.has) ? STATUS_LABEL.belum : h === d ? 'Sesuai' : h < d ? 'Kurang' : 'Lebih', v.map(r => r.sku + ': ' + r.counted + ' / ' + r.dms).join('; ')]);
+  }
+  await saveXlsx(name, [['Rekap', aoa, [16, 16, 36, 10]], ['Per Device', dev, [18, 16, 12, 8, 8, 8, 12]], ['Barcode Dobel', bc, [16, 24, 36, 16, 16, 16, 16, 50]]]);
 }
 
 /* ================= import DMS ================= */
 const ALIAS = {
-  s: ['sku','kode','kode_barang','kode_produk','item_code','itemcode','product_code','kd_brg','kode_item','kodebarang'],
-  b: ['barcode','ean','upc','barcode_pcs','gtin','barcode_satuan'],
-  bk: ['barcode_karton','barcode_ctn','barcode_dus','ean_karton','barcode_box'],
-  n: ['nama','nama_barang','nama_produk','name','product_name','deskripsi','description','item_name','namabarang'],
-  k: ['isi_karton','isi','pcs_per_karton','konversi','isi_ctn','pcs_karton','qty_per_karton','isi_dus','isi_per_karton'],
+  s: ['sku','kode','kode_barang','kode_produk','item_code','itemcode','product_code','kd_brg','kode_item','kodebarang','sku_code','kode_sku'],
+  b: ['barcode','ean','upc','barcode_pcs','gtin','barcode_satuan','barcode_product_pc','barcode_product','barcode_pc'],
+  bk: ['barcode_karton','barcode_ctn','barcode_dus','ean_karton','barcode_box','barcode_karton_cs','barcode_cs','barcode_case','barcode_carton'],
+  n: ['nama','nama_barang','nama_produk','name','product_name','deskripsi','description','item_name','namabarang','sku_description','nama_sku'],
+  k: ['isi_karton','isi','pcs_per_karton','konversi','isi_ctn','pcs_karton','qty_per_karton','isi_dus','isi_per_karton','pc_cs','pcs_cs'],
   q: ['stok','stock','qty','stok_dms','saldo','stok_akhir','on_hand','qty_pcs','total_pcs'],
   a: ['ada_stok'],
   qk: ['stok_karton','karton','ctn','dus'], ql:['stok_lusin','lusin','lsn','dzn'], qp: ['stok_pcs','pcs','stok_pcs_sisa','eceran']
@@ -942,7 +1164,18 @@ function parseDelimited(text){
   if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
   return rows;
 }
-const int = v => { const n = parseInt(String(v ?? '').replace(/[^\d-]/g, ''), 10); return isNaN(n) ? 0 : n; };
+// Angka dari DMS: "1.200" dan "1,200" = 1200, tetapi "25.00" dan "25,0" = 25 (desimal dibuang, bukan digabung).
+const int = v => {
+  let s = String(v ?? '').replace(/[^\d.,-]/g, '');
+  const m = s.match(/^(.*)([.,])(\d*)$/);
+  if (m && (m[3].length !== 3 || (/[.,]/.test(m[1]) && !m[1].includes(m[2])))) s = m[1];
+  const n = parseInt(s.replace(/[.,]/g, ''), 10); return isNaN(n) ? 0 : n;
+};
+// Excel: pakai nilai asli untuk angka. Teks tampilannya bisa "8.99123E+12" (barcode) atau "25.00" (stok).
+function xlsxRows(X, ws){
+  const f = X.utils.sheet_to_json(ws, {header: 1, raw: false, defval: ''}), r = X.utils.sheet_to_json(ws, {header: 1, raw: true, defval: ''});
+  return r.map((row, i) => row.map((v, j) => typeof v === 'number' && !/^0\d+$/.test(f[i][j]) ? String(Math.trunc(v + (v < 0 ? -1e-6 : 1e-6))) : f[i][j]));
+}
 function parseDmsRows(rows, fileName, noStock){
   rows = rows.filter(r => r && r.some(c => String(c ?? '').trim() !== ''));
   if (rows.length < 2) return {items: [], error: 'Data kosong atau hanya berisi header.'};
@@ -974,7 +1207,7 @@ async function readDmsFile(f){
       const X = await xlsxLib();
       const wb = X.read(await f.arrayBuffer(), {type: 'array'});
       const ws = wb.Sheets[wb.SheetNames[0]];
-      S.parsed = parseDmsRows(X.utils.sheet_to_json(ws, {header: 1, raw: false, defval: ''}), f.name);
+      S.parsed = parseDmsRows(xlsxRows(X, ws), f.name);
     } else {
       S.parsed = parseDmsRows(parseDelimited((await f.text()).replace(/^﻿/, '')), f.name);
     }
@@ -993,6 +1226,7 @@ function importImpact(p){
   });
   return {lost, changed};
 }
+const badBar = i => [i.b, i.bk].some(b => b && !gtinOk(b) && !(/^\d{11,13}$/.test(b) && gtinOk(b.padStart(14, '0'))));
 function renderDmsPreview(){
   const box = $('#dmsPreview'); const p = S.parsed;
   const fileBtn = document.querySelector('.dms-act .btn.file'); if (fileBtn) fileBtn.classList.toggle('primary', !p || !!p.error);
@@ -1003,7 +1237,9 @@ function renderDmsPreview(){
   const key = p.fileName + '|' + p.items.length; if (S.impKey !== key) { S.impKey = key; S.impAck = false; }
   const lst = x => esc(x.slice(0, 5).join(', ')) + (x.length > 5 ? ' dan ' + (x.length - 5) + ' lainnya' : '');
   const impHtml = nImp ? '<div class="ng-impact"><p>' + (imp.lost.length ? '<b>' + fmt(imp.lost.length) + ' SKU yang sudah dihitung tidak ada di file baru</b> (' + lst(imp.lost) + '). Hitungannya akan terbaca 0 pcs.' : '') + (imp.lost.length && imp.changed.length ? '<br>' : '') + (imp.changed.length ? '<b>' + fmt(imp.changed.length) + ' SKU berubah isi per karton</b> (' + lst(imp.changed) + '). Total pcs hitungan dalam karton ikut berubah.' : '') + '</p></div><label class="ng-ck"><input type="checkbox" id="impAck"' + (S.impAck ? ' checked' : '') + '><span>Saya mengerti</span></label>' : '';
-  const warn = [p.skipped ? '<span class="pill luar">' + fmt(p.skipped) + ' baris tanpa SKU dilewati</span>' : '', p.dup ? '<span class="pill luar">' + fmt(p.dup) + ' SKU dobel dijumlahkan</span>' : ''].join('');
+  const warn = [p.skipped ? '<span class="pill luar">' + fmt(p.skipped) + ' baris tanpa SKU dilewati</span>' : '', p.dup ? '<span class="pill luar">' + fmt(p.dup) + ' SKU dobel dijumlahkan</span>' : '',
+    p.items.some(i => !i.bk) ? '<span class="pill luar">' + fmt(p.items.filter(i => !i.bk).length) + ' SKU tanpa barcode karton</span>' : '',
+    p.items.some(badBar) ? '<span class="pill luar">' + fmt(p.items.filter(badBar).length) + ' SKU barcodenya rusak atau tidak valid</span>' : ''].join('');
   box.innerHTML = `<div class="prevbox">
     <div><b>${fmt(p.items.length)} SKU</b> terbaca dari ${esc(p.fileName)} · total ${fmt(tot)} pcs</div>
     ${warn ? '<div class="prevwarn">' + warn + '</div>' : ''}
@@ -1019,7 +1255,7 @@ async function importMaster(){
   const btn = $('#impYes') || $('#impBtn'); if (btn) { btn.disabled = true; btn.textContent = 'Menyimpan…'; }
   try {
     if (!S.sessionId) { toast('Pilih sesi dulu sebelum import stok DMS'); S.confirmImport = false; renderDmsPreview(); return; }
-    const d = await API.post({action: 'importMaster', sesi: S.sessionId, fileName: p.fileName, rows: p.items.map(i => [i.s, i.b || '', i.bk || '', i.n, i.k, i.qk, i.ql, i.qp])});
+    const d = await API.post({action: 'importMaster', sesi: S.sessionId, fileName: p.fileName, rows: p.items.map(i => [i.s, i.b || '', i.bk || '', i.n, i.k].concat(p.split ? [i.qk, i.ql, i.qp] : [0, 0, i.q]))});
     S.parsed = null; S.confirmImport = false; renderDmsPreview();
     if (d && d.sessions) setSessions(d.sessions);
     await syncMaster(true);
@@ -1045,7 +1281,7 @@ function renderDms(){
   const cs = curSession(), sn = cs ? esc(cs.name) : '';
   $('#dmsMeta').innerHTML = S.master.items.length
     ? (cs ? mi('<rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4h6v3H9z"/>', 'Sesi', sn, 'wide') : '') + mi('<path d="M12 3l9 5-9 5-9-5 9-5zM3 13l9 5 9-5"/>', 'Data', fmt(S.master.items.length) + ' SKU') + mi('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>', 'Diperbarui', m && m.importedAt ? esc(fmtDate(m.importedAt)) : '-') + (m && m.fileName ? mi('<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5zM14 3v5h5"/>', 'File', esc(m.fileName), 'wide') : '')
-    : '<div class="empty">' + (cs ? 'Belum ada stok DMS untuk sesi "' + sn + '". Unggah file khusus sesi ini.' : 'Belum ada sesi. Buat atau pilih sesi dulu, lalu unggah stok DMS.') + '</div>';
+    : '<div class="empty">' + (cs ? 'Belum ada stok DMS untuk sesi "' + sn + '"' : 'Pilih sesi dulu') + '</div>';
   const q = norm(S.dmsSearch);
   const all = S.master.items;
   const bySearch = q ? all.filter(p => norm(p.s).includes(q) || norm(p.n).includes(q) || norm(p.b).includes(q) || norm(p.bk).includes(q)) : all;
@@ -1064,7 +1300,7 @@ function renderDms(){
   $('#dmsRst').hidden = !(S.dmsSearch.trim() || f !== 'semua' || S.dmsSort !== 'sku');
   $('#dmsCntMeta').textContent = list.length === all.length ? fmt(all.length) + ' SKU' : fmt(list.length) + ' dari ' + fmt(all.length) + ' SKU';
   const shown = list.slice(0, S.dmsLimit);
-  $('#dmsList').innerHTML = shown.length ? shown.map(dmsCard).join('') : '<div class="empty">' + (all.length ? 'Tidak ada barang yang cocok. Hapus pencarian atau filter.' : 'Unggah file dari DMS untuk mulai.') + '</div>';
+  $('#dmsList').innerHTML = shown.length ? shown.map(dmsCard).join('') : '<div class="empty">' + (all.length ? 'Tidak ada barang yang cocok' : 'Belum ada data') + '</div>';
   $('#dmsMore').textContent = 'Tampilkan lebih banyak (' + fmt(Math.max(0, list.length - S.dmsLimit)) + ' lagi)';
   $('#dmsMore').hidden = list.length <= S.dmsLimit;
 }
@@ -1084,19 +1320,14 @@ function renderSesi(){
     const use = cur ? '<span class="you">Dipakai</span>' : `<button class="btn sm" type="button" data-use="${esc(s.id)}">Pakai</button>`;
     const lnk = MODE === 'admin' ? `<button class="btn sm" type="button" data-copylink="${esc(s.id)}">Salin link</button><button class="btn sm danger" type="button" data-rotlink="${esc(s.id)}">Ganti link</button>` : '';
     const adm = MODE === 'admin' ? IB.tog('data-toggle="' + esc(s.id) + '"', closed ? 'Buka lagi sesi' : 'Tutup sesi', closed) + IB.del('data-sdel="' + esc(s.id) + '"', 'Hapus sesi') : '';
-    return `<div class="sess ${cur ? 'cur' : ''}">${ico}<div class="it-i"><div class="nm">${esc(s.name)}</div><div class="sk">Dibuat ${esc(fmtDate(s.createdAt))} · <span class="pill ${closed ? 'closed' : 'open'}">${lbl}</span></div></div><div class="it-a">${use}${lnk}${adm}</div>${S.confirmRotate === s.id ? `<div class="confirm"><span>Link lama sesi "${esc(s.name)}" langsung mati. Penghitung perlu link baru. Hitungan tetap aman.</span><button class="btn sm danger" type="button" data-rotyes="${esc(s.id)}">Ya, ganti</button><button class="btn sm" type="button" data-rotno="1">Batal</button></div>` : ''}${S.confirmSess === s.id ? `<div class="confirm"><span>Hapus sesi "${esc(s.name)}" beserta hitungan semua device di Google Sheet? Tidak bisa dibatalkan.</span><button class="btn sm danger" type="button" data-sdelyes="${esc(s.id)}">Ya, hapus</button><button class="btn sm" type="button" data-scancel="1">Batal</button></div>` : ''}</div>`;
-  }).join('') : `<div class="empty">${MODE === 'hitung' ? 'Belum ada sesi yang berjalan. Minta admin membuat sesi.' : 'Belum ada sesi. Buat sesi di bawah, lalu bagikan link penghitung.'}</div>`;
-  renderCounterLink();
+    return `<div class="sess ${cur ? 'cur' : ''}">${ico}<div class="it-i"><div class="nm">${esc(s.name)}</div><div class="sk">${esc(fmtDate(s.createdAt))} <span class="pill ${closed ? 'closed' : 'open'}">${lbl}</span></div></div><div class="it-a">${use}${lnk}${adm}</div>${S.confirmRotate === s.id ? `<div class="confirm"><span>Link lama sesi "${esc(s.name)}" langsung mati. Penghitung perlu link baru. Hitungan tetap aman.</span><button class="btn sm danger" type="button" data-rotyes="${esc(s.id)}">Ya, ganti</button><button class="btn sm" type="button" data-rotno="1">Batal</button></div>` : ''}${S.confirmSess === s.id ? `<div class="confirm"><span>Hapus sesi "${esc(s.name)}" beserta hitungan semua device di Google Sheet? Tidak bisa dibatalkan.</span><button class="btn sm danger" type="button" data-sdelyes="${esc(s.id)}">Ya, hapus</button><button class="btn sm" type="button" data-scancel="1">Batal</button></div>` : ''}</div>`;
+  }).join('') : `<div class="empty">${MODE === 'hitung' ? 'Belum ada sesi. Hubungi admin.' : 'Belum ada sesi'}</div>`;
 }
 function counterUrl(code){
   const k = encodeURIComponent(code || '');
   if (window.APP_CONFIG && window.APP_CONFIG.COUNTER_URL) return window.APP_CONFIG.COUNTER_URL + '?k=' + k;
   if (window.APP_CONFIG && window.APP_CONFIG.EMBEDDED) return window.APP_CONFIG.APPS_SCRIPT_URL + '?page=hitung&k=' + k;
   return new URL('hitung.html?k=' + k, location.href).toString();
-}
-function renderCounterLink(){
-  const box = $('#counterLink'); if (!box) return;
-  box.innerHTML = '<div class="empty">Setiap sesi punya link penghitung sendiri. Salin dari tombol "Salin link" di daftar sesi di atas. Link hanya membuka sesinya, jadi beberapa sesi bisa berjalan bersamaan tanpa tercampur.</div>';
 }
 async function copyCounter(sid){
   const s = S.sessions.find(x => x.id === sid); if (!s || !s.kode) { toast('Link belum tersedia, muat ulang daftar sesi'); return; }
@@ -1205,7 +1436,7 @@ on('#scanBtn', 'click', handleScan);
 on('#camBtn', 'click', openCam);
 on('#fabCam', 'click', () => { if (S.tab !== 'hitung') setTab('hitung'); openCam(); });
 on('#camClose', 'click', closeCam);
-on('#suggest', 'click', e => { const b = e.target.closest('[data-sku]'); if (!b) return; const p = productFor(b.dataset.sku); const u = b.dataset.u || null; $('#scanInput').value = ''; renderSuggest([]); scanMsg(''); if (p) openCard(p, p.s, u); });
+on('#suggest', 'click', e => { const b = e.target.closest('[data-sku]'); if (!b) return; const p = productFor(b.dataset.sku); const u = b.dataset.u || null; if (unsavedCard()) return; $('#scanInput').value = ''; renderSuggest([]); scanMsg(''); if (p) openCard(p, p.s, u); });
 on('#quickOn', 'change', e => { S.quickOn = e.target.checked; S.quickCond = null; LS.set('so-quick', S.quickOn ? '1' : '0'); renderSuggest([]); renderHitung(); });
 on('#quickCond', 'click', e => { const b = e.target.closest('[data-c]'); if (!b) return; S.quickCond = b.dataset.c; renderHitung(); });
 on('#condSeg', 'click', e => { const b = e.target.closest('[data-c]'); if (!b || !S.current) return; S.current.cond = b.dataset.c; document.querySelectorAll('#condSeg button').forEach(x => x.setAttribute('aria-pressed', String(x.dataset.c === S.current.cond))); updatePreview(); });
@@ -1305,7 +1536,7 @@ on('#dmsMore', 'click', () => { S.dmsLimit += 300; renderDms(); });
 function saveDeviceName(){
   const v = $('#devName').value.trim().toUpperCase().slice(0, 40); if (!v) { $('#devName').focus(); return; }
   S.deviceName = v; S.nameEditing = false; LS.set('so-device-name', v); toast('Nama device: ' + v);
-  if (S.local && Object.keys(S.local.items).length) { const first = Object.keys(S.local.items)[0]; markDirty(first); saveLocal(); schedulePush(500); }
+  if (S.local && Object.keys(S.local.items).length) { const first = Object.keys(S.local.items)[0]; if (!S.dirty[first]) S.dirty[first] = rid(); saveLocal(); schedulePush(500); }
   renderAll();
 }
 function syncRequired(){
@@ -1365,11 +1596,16 @@ document.addEventListener('click', e => {
   st.q = ''; st.f = 'semua'; st.sort = 'baru'; $('#' + pfx + 'Q').value = ''; if (pfx === 'log') S.logAll = false; renderHitungLists();
 });
 // isian jumlah: hanya angka bulat, tanpa minus, maksimal 6 digit
-let numTs = 0;
+let numTs = 0, ovfId = '', ovfAt = 0;
 function numToast(msg){ if (Date.now() - numTs > 1500) { numTs = Date.now(); toast(msg); } }
 document.addEventListener('input', e => {
   const t = e.target; if (!t.matches || !t.matches('#qK,#qL,#qP,#qI,#le-k,#le-l,#le-p,#e-k,#e-l,#e-p')) return;
   const v = t.value; let c = v, msg = '';
+  // Scanner mengetik barcode ke kolom jumlah: kosongkan, jangan sisakan potongan angkanya.
+  const nowT = Date.now();
+  if (v.replace(/\D/g, '').length > 6 || (t.id === ovfId && nowT - ovfAt < 400)) {
+    ovfId = t.id; ovfAt = nowT; t.value = ''; numToast('Angka terlalu besar atau itu barcode. Jumlah dikosongkan, isi ulang.'); return;
+  }
   if (c.includes('-')) { c = ''; msg = 'Jumlah tidak boleh minus'; }
   else {
     c = c.replace(/[^\d.,]/g, '');
@@ -1389,6 +1625,7 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape' && Cam.active
 // Sudah punya kode (link penghitung atau login sebelumnya): langsung buka aplikasi dari data
 // tersimpan, tanpa layar login. Login ke server jalan di belakang; layar login baru muncul
 // kalau server menolak kodenya.
+if (!NATIVE_SCAN) loadZxing().catch(() => {});   // siapkan lebih awal selagi sinyal masih ada
 if (S.code) { $('#codeInput').value = S.code; showApp(); login(S.code, true); }
 else $('#codeInput').focus();
 

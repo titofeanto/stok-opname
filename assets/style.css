@@ -440,7 +440,17 @@ details textarea{margin-top:8px}
 .ib-ghost{background:var(--surface-2);color:var(--ink-2)}
 .you{font-size:12px;font-weight:700;padding:5px 11px}
 .sess-new{margin-top:14px;padding-top:12px;border-top:1px solid var(--line)}
-@media (max-width:420px){.sess{grid-template-columns:auto minmax(0,1fr)}.sess .it-a{grid-column:1/-1;justify-content:flex-end}}
+/* HP: gembok dan hapus di samping nama, tombol teks satu baris penuh di bawahnya */
+@media (max-width:640px){
+  .sess{display:flex;flex-wrap:wrap;gap:8px}
+  .sess .it-a{display:contents}
+  .sess .it-i{flex:1 1 calc(100% - 150px);min-width:0}
+  .sess .it-a .ib{order:1;flex:none}
+  .sess .it-a .btn,.sess .it-a .you{order:2;flex:1 1 auto;min-height:44px;display:inline-flex;align-items:center;justify-content:center;white-space:nowrap}
+  .sess .it-a .btn{padding-inline:10px}
+  .sess .confirm{order:3;flex:1 1 100%}
+  .sess .confirm .btn{min-height:44px}
+}
 
 #devName{text-transform:uppercase}
 #devName::placeholder{text-transform:none}
@@ -522,7 +532,7 @@ details textarea{margin-top:8px}
 .mi3 b{font-size:13px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dms-act{display:grid;gap:8px}
 .dms-sub{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
-.dms-sub .btn{white-space:normal;min-width:0}
+.dms-sub .btn{white-space:normal;min-width:0;padding-inline:10px}
 @media (max-width:359px){.dms-sub{grid-template-columns:1fr}}
 .btn.ic{display:inline-flex;align-items:center;justify-content:center;gap:8px}
 .btn.ic svg{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round}
@@ -735,3 +745,5 @@ input:focus,textarea:focus{box-shadow:0 0 0 3px color-mix(in srgb,var(--brand) 3
   .tabs .fab{position:relative;overflow:visible}
   .tabs .fab .fab-l{display:block;position:absolute;top:calc(100% + 8px);left:50%;transform:translateX(-50%);margin-top:0;font-size:11px;font-weight:600;color:var(--ink-2);white-space:nowrap;line-height:1.2}
 }
+
+.pc-match{margin:4px 0;font-size:14px;font-weight:600;color:var(--ok)}

@@ -122,12 +122,23 @@ function jsonOut_(obj) {
 function locked_(fn) {
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(25000)) return jsonOut_({ error: 'busy', message: 'Server sedang sibuk, coba lagi.' });
-  try { return fn(); } finally { lock.releaseLock(); }
+  // flush sebelum lock dilepas: tanpa ini HP berikutnya bisa membaca Sheet yang belum terbarui
+  // dan menulis di baris yang sama, sehingga hitungan HP sebelumnya hilang.
+  try { return fn(); } finally { try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); } }
+}
+
+// Tambah baris kalau grid Sheet tidak cukup (tab baru hanya 1000 baris).
+function ensureRows_(sh, need) {
+  const max = sh.getMaxRows();
+  if (need > max) sh.insertRowsAfter(max, need - max + 500);
 }
 
 /* ---------------- sheets & config ---------------- */
 
 function ensureSheets_(ss) {
+  // Pemeriksaan tab cukup sesekali; dilakukan di setiap permintaan membuat server lambat saat banyak HP.
+  const cache = CacheService.getScriptCache();
+  if (cache.get('sheets_ok') && [SH.CONFIG, SH.MASTER, SH.SESI, SH.HITUNG, SH.LOG].every(n => ss.getSheetByName(n))) return;
   if (!ss.getSheetByName(SH.CONFIG)) {
     const c = ss.insertSheet(SH.CONFIG);
     c.getRange(1, 1, 3, 2).setValues([['key', 'value'], ['kode_akses', 'GUDANG-2026'], ['nama_gudang', 'Gudang Utama']]);
@@ -152,6 +163,8 @@ function ensureSheets_(ss) {
   });
   // Sesi yang dibuat sebelum waktu ini masih memakai Master_DMS lama; sesi baru wajib import master sendiri.
   if (!String(readConfig_(ss).master_per_sesi_sejak || '').trim()) setConfig_(ss, 'master_per_sesi_sejak', new Date().toISOString());
+  SpreadsheetApp.flush();
+  cache.put('sheets_ok', '1', 600);
 }
 
 function readConfig_(ss) {
@@ -179,14 +192,13 @@ function ensureSessionCodes_(ss) {
   const sh = ss.getSheetByName(SH.SESI);
   const n = sh.getLastRow();
   if (n < 2) return;
-  const rng = sh.getRange(2, 1, n - 1, 6), v = rng.getValues();
-  let dirty = false;
-  v.forEach(r => { if (r[0] && !String(r[5] || '').trim()) { r[5] = newCounterCode_(); dirty = true; } });
-  if (dirty) {
-    const lock = LockService.getScriptLock();
-    if (!lock.tryLock(25000)) return;
-    try { sh.getRange(2, 6, v.length, 1).setValues(v.map(r => [r[5]])); } finally { lock.releaseLock(); }
-  }
+  const missing = r => r[0] && !String(r[5] || '').trim();
+  if (!sh.getRange(2, 1, n - 1, 6).getValues().some(missing)) return;
+  locked_(() => {
+    // Baca ulang di dalam lock: sesi bisa bertambah atau terhapus sejak pembacaan pertama.
+    const m = sh.getLastRow(); if (m < 2) return;
+    sh.getRange(2, 1, m - 1, 6).getValues().forEach((r, i) => { if (missing(r)) sh.getRange(i + 2, 6).setValue(newCounterCode_()); });
+  });
 }
 
 function rotateSessionCode_(ss, p) {
@@ -200,11 +212,11 @@ function rotateSessionCode_(ss, p) {
 // Kolom yang boleh dilihat penghitung. Daftar putih, bukan daftar hitam: kolom stok
 // dengan nama apa pun (stok, saldo, qty, karton, ...) tidak pernah ikut terkirim.
 const COUNTER_COLS = {
-  sku: ['sku','kode','kode_barang','kode_produk','item_code','itemcode','product_code','kd_brg','kode_item','kodebarang'],
-  barcode: ['barcode','ean','upc','barcode_pcs','gtin','barcode_satuan'],
-  barcode_karton: ['barcode_karton','barcode_ctn','barcode_dus','ean_karton','barcode_box'],
-  nama: ['nama','nama_barang','nama_produk','name','product_name','deskripsi','description','item_name','namabarang'],
-  isi_karton: ['isi_karton','isi','pcs_per_karton','konversi','isi_ctn','pcs_karton','qty_per_karton','isi_dus','isi_per_karton'],
+  sku: ['sku','kode','kode_barang','kode_produk','item_code','itemcode','product_code','kd_brg','kode_item','kodebarang','sku_code','kode_sku'],
+  barcode: ['barcode','ean','upc','barcode_pcs','gtin','barcode_satuan','barcode_product_pc','barcode_product','barcode_pc'],
+  barcode_karton: ['barcode_karton','barcode_ctn','barcode_dus','ean_karton','barcode_box','barcode_karton_cs','barcode_cs','barcode_case','barcode_carton'],
+  nama: ['nama','nama_barang','nama_produk','name','product_name','deskripsi','description','item_name','namabarang','sku_description','nama_sku'],
+  isi_karton: ['isi_karton','isi','pcs_per_karton','konversi','isi_ctn','pcs_karton','qty_per_karton','isi_dus','isi_per_karton','pc_cs','pcs_cs'],
 };
 
 function masterForCounter_(values) {
@@ -213,7 +225,9 @@ function masterForCounter_(values) {
   const keys = Object.keys(COUNTER_COLS);
   const idx = keys.map(k => head.findIndex(h => COUNTER_COLS[k].indexOf(h) >= 0));
   // Hanya penanda 1/0 (ada stok atau tidak), tanpa jumlah, untuk ikon di daftar pilihan SKU.
-  const sIdx = ['stok_karton', 'stok_lusin', 'stok_pcs'].map(n => head.indexOf(n)).filter(i => i >= 0);
+  const STOK = [['stok_karton', 'karton', 'ctn', 'dus'], ['stok_lusin', 'lusin', 'lsn', 'dzn'], ['stok_pcs', 'pcs', 'stok_pcs_sisa', 'eceran']];
+  let sIdx = STOK.map(a => head.findIndex(h => a.indexOf(h) >= 0)).filter(i => i >= 0);
+  if (!sIdx.length) sIdx = [head.findIndex(h => ['stok', 'stock', 'qty', 'stok_dms', 'saldo', 'stok_akhir', 'on_hand', 'qty_pcs', 'total_pcs'].indexOf(h) >= 0)].filter(i => i >= 0);
   const num = v => parseInt(String(v == null ? '' : v).replace(/[^\d-]/g, ''), 10) || 0;
   return [keys.concat('ada_stok')].concat(values.slice(1).map(r =>
     idx.map(i => (i >= 0 ? r[i] : '')).concat(sIdx.some(i => num(r[i]) > 0) ? '1' : '0')));
@@ -258,7 +272,7 @@ function createSession_(ss, p) {
   const name = String(p.nama || '').trim().slice(0, 80);
   if (!name) return jsonOut_({ error: 'bad_request', message: 'Nama sesi kosong.' });
   const id = 's-' + Utilities.getUuid().replace(/-/g, '').slice(0, 10);
-  ss.getSheetByName(SH.SESI).appendRow([id, name, 'open', new Date().toISOString(), String(p.device_nama || ''), newCounterCode_()]);
+  ss.getSheetByName(SH.SESI).appendRow([id, "'" + name, 'open', new Date().toISOString(), String(p.device_nama || ''), newCounterCode_()]);
   return jsonOut_({ ok: true, id: id, sessions: readSessions_(ss, true) });
 }
 
@@ -281,8 +295,9 @@ function deleteSession_(ss, p) {
   const v = h.getDataRange().getValues();
   const keep = [v[0]].concat(v.slice(1).filter(r => String(r[0]) !== id));
   if (keep.length !== v.length) {
-    h.getRange(1, 1, v.length, v[0].length).clearContent();
+    // Tulis dulu, baru kosongkan sisanya: kalau proses terputus, hitungan sesi lain tidak hilang.
     h.getRange(1, 1, keep.length, keep[0].length).setValues(keep);
+    h.getRange(keep.length + 1, 1, v.length - keep.length, v[0].length).clearContent();
   }
   return jsonOut_({ ok: true, sessions: readSessions_(ss, true) });
 }
@@ -316,24 +331,38 @@ function push_(ss, p) {
   const items = Array.isArray(p.items) ? p.items : [];
   const sh = ss.getSheetByName(SH.HITUNG);
   const v = sh.getDataRange().getValues();
-  const idx = {};
+  const idx = Object.create(null);
   for (let i = 1; i < v.length; i++) {
     if (String(v[i][0]) === sesi && String(v[i][1]) === dev) idx[String(v[i][3]) + (String(v[i][8] || '') === 'rusak' ? '#B' : '')] = i;
   }
-  const changed = [], appended = [];
-  items.forEach(it => {
+  // Validasi seluruh kiriman sebelum menulis. Satu baris per SKU dan kondisi.
+  const latest = new Map();
+  for (const it of items) {
     const key = String(it.sku || '').trim();
-    if (!key) return;
+    const time = Date.parse(it.at);
+    if (!key || key === '#B' || !Number.isFinite(time))
+      return jsonOut_({ error: 'bad_request', message: 'SKU atau waktu hitungan tidak valid.' });
+    if (!latest.has(key) || time > latest.get(key).time) latest.set(key, {it, time});
+  }
+  const changed = [], appended = [], skipped = [];
+  latest.forEach(({it, time}, key) => {
     const bad = /#B$/.test(key), sku = bad ? key.slice(0, -2) : key;
-    if (!sku) return;
-    const row = [sesi, dev, devName, sku, toInt_(it.k), toInt_(it.l), toInt_(it.p), String(it.at || new Date().toISOString()), bad ? 'rusak' : ''];
-    if (idx[key] != null) { v[idx[key]] = row; changed.push(idx[key]); }
-    else appended.push(row);
-  });
-  // Nama device ikut diperbarui di semua baris device ini.
-  Object.keys(idx).forEach(sku => {
-    const i = idx[sku];
-    if (String(v[i][2]) !== devName) { v[i][2] = devName; if (changed.indexOf(i) < 0) changed.push(i); }
+    const row = [sesi, dev, devName, sku, toInt_(it.k), toInt_(it.l), toInt_(it.p), new Date(time).toISOString(), bad ? 'rusak' : ''];
+    const i = idx[key];
+    if (i == null) { appended.push(row); return; }
+    const old = v[i];
+    const previous = old[7] instanceof Date ? old[7].getTime() : Date.parse(old[7]);
+    if (time <= previous) {
+      if ([4, 5, 6].some(j => row[j] !== Number(old[j]))) {
+        skipped.push({sku: key, k: Number(old[4]), l: Number(old[5]), p: Number(old[6]), at: new Date(previous).toISOString()});
+      } else if (time === previous && old[2] !== devName) {
+        old[2] = devName;
+        changed.push(i);
+      }
+      return;
+    }
+    v[i] = row;
+    changed.push(i);
   });
 
   if (changed.length > 25) {
@@ -341,7 +370,11 @@ function push_(ss, p) {
   } else {
     changed.forEach(i => sh.getRange(i + 1, 1, 1, 9).setValues([v[i].slice(0, 9)]));
   }
-  if (appended.length) sh.getRange(sh.getLastRow() + 1, 1, appended.length, 9).setValues(appended);
+  if (appended.length) {
+    const at = sh.getLastRow() + 1;
+    ensureRows_(sh, at + appended.length - 1);
+    sh.getRange(at, 1, appended.length, 9).setValues(appended);
+  }
 
   // Log: lewati id yang sudah pernah diterima (kiriman ulang saat sinyal putus).
   const logs = Array.isArray(p.log) ? p.log.slice(0, 500) : [];
@@ -354,13 +387,14 @@ function push_(ss, p) {
     });
     if (rows.length) {
       const lg = ss.getSheetByName(SH.LOG);
+      ensureRows_(lg, lg.getLastRow() + rows.length);
       lg.getRange(lg.getLastRow() + 1, 1, rows.length, rows[0].length).setValues(rows);
       const put = {};
       rows.forEach(r => { put['log_' + r[0]] = '1'; });
       cache.putAll(put, 21600);
     }
   }
-  return jsonOut_({ ok: true, saved: items.length, serverTime: new Date().toISOString() });
+  return jsonOut_({ ok: true, saved: changed.length + appended.length, skipped, serverTime: new Date().toISOString() });
 }
 
 function toInt_(x) { const n = parseInt(x, 10); return isNaN(n) ? 0 : n; }
@@ -380,6 +414,7 @@ function importMaster_(ss, p) {
   sh.getRange('A:C').setNumberFormat('@');
   const data = [HEAD.Master_DMS].concat(rows.map(r => [
     String(r[0] || ''), String(r[1] || ''), String(r[2] || ''), String(r[3] || ''), toInt_(r[4]), toInt_(r[5]), toInt_(r[6]), toInt_(r[7])]));
+  ensureRows_(sh, data.length);
   sh.getRange(1, 1, data.length, HEAD.Master_DMS.length).setValues(data);
   sh.getRange(1, 1, 1, HEAD.Master_DMS.length).setFontWeight('bold');
   sh.setFrozenRows(1);
