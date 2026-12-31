@@ -4,20 +4,25 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#1769C8">
-<title>Stok Opname Gudang</title>
+<meta name="theme-color" content="#EEEAE1" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#20211E" media="(prefers-color-scheme: dark)">
+<title>Klop · Stok Opname | Admin</title>
+<link rel="icon" type="image/svg+xml" href="assets/klop/favicon.svg">
+<link rel="icon" type="image/png" href="assets/klop/icon-32.png">
+<link rel="apple-touch-icon" href="assets/klop/apple-touch-icon.png">
+<meta name="application-name" content="Klop">
+<meta name="apple-mobile-web-app-title" content="Klop">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap">
-<link rel="stylesheet" href="assets/style.css?v=68">
+<link rel="stylesheet" href="assets/style.css?v=klop02b">
 </head>
 <body>
 
 <!-- LOGIN -->
 <div class="login-wrap" id="loginScreen">
   <form class="login-box" id="loginForm" autocomplete="off">
-    <span class="mark big" aria-hidden="true">SO</span>
-    <h1>Stok Opname</h1>
+    <h1 class="klop-login"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/klop/logo-negatif.svg"><img width="178" height="101" src="assets/klop/logo-utama.svg" alt="Klop · Stok Opname"></picture></h1>
     <p>Hitung stok gudang, bandingkan dengan DMS</p>
     <label class="lbl" for="codeInput">Kode admin <span class="req">*</span></label>
     <input type="text" id="codeInput" autocomplete="off" autocapitalize="characters" placeholder="Kode admin">
@@ -31,8 +36,8 @@
   <header class="top">
     <div class="top-row">
       <div class="brand">
-        <span class="mark" aria-hidden="true">SO</span>
-        <div><div class="brand-t" id="brandT">Stok Opname</div><div class="brand-s" id="hdrGudang">Gudang</div></div>
+        <picture><source media="(prefers-color-scheme: dark)" srcset="assets/klop/logo-negatif.svg"><img width="95" height="54" src="assets/klop/logo-utama.svg" alt="Klop · Stok Opname"></picture>
+        <div><div class="brand-t" id="brandT">Admin</div><div class="brand-s" id="hdrGudang">Gudang</div></div>
       </div>
       <button class="hdr-btn" id="refreshBtn" type="button" aria-label="Muat ulang data"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 4v5h-5"/></svg></button>
     </div>
@@ -303,6 +308,6 @@
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
 <script src="assets/config.js?v=5"></script>
-<script src="assets/app.js?v=68"></script>
+<script src="assets/app.js?v=klop02b"></script>
 </body>
 </html>

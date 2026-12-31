@@ -1,25 +1,26 @@
 :root{
   color-scheme:light;
-  --bg:#EAF2FA; --surface:#FFFFFF; --surface-2:#F2F7FC; --line:#DCE7F2; --ink:#0F1B33; --ink-2:#5C6F86;
-  --brand:#1769C8; --brand-2:#2B86E0; --brand-deep:#0B3A8F; --brand-soft:#E3EFFC; --brand-ink:#FFFFFF; --cyan:#19B5E0; --cyan-2:#0E94C4;
-  --accent:#F2B705; --accent-ink:#1B2A1F; --focus:#2A56A0;
-  --ok:#14804F; --ok-bg:#DDF6E8; --minus:#C0392B; --minus-bg:#FBE4E0; --plus:#1769C8; --plus-bg:#E3EFFC; --warn-bg:#FFF3C4; --warn-ink:#6B5200;
-  --shadow:0 8px 28px rgba(15,60,130,.12); --shadow-s:0 2px 10px rgba(15,60,130,.07);
+  --bg:#F4F2ED; --surface:#FFFDF9; --surface-2:#F5F3EE; --line:#DEDAD2; --ink:#242421; --ink-2:#615F58;
+  --brand:#914012; --brand-2:#AC501F; --brand-deep:#77350E; --brand-soft:#FBE7D9; --brand-ink:#FFFDF9; --cyan:#DE642F; --cyan-2:#AE461B;
+  --accent:#FFA16A; --accent-ink:#242421; --focus:#A84313; --header:#EEEAE1; --action:#292924; --action-ink:#FFFDF9;
+  --ok:#176445; --ok-bg:#DFF1E6; --minus:#A7322E; --minus-bg:#FCE5DE; --plus:#235A75; --plus-bg:#DFEEF1; --warn-bg:#FFF0CD; --warn-ink:#735000;
+  --shadow:0 8px 28px rgba(59,48,34,.10); --shadow-s:0 2px 10px rgba(59,48,34,.06);
   --r:16px; --r-s:10px; --r-l:24px;
   --body:"Inter",system-ui,-apple-system,"Segoe UI",sans-serif;
   --mono:var(--body);
-  --on-brand:#FFFFFF; --live:#4ADE80; --pending:#FBBF24; --down:#F87171;
-  --wait:#D99A00; --idle:#7B8EA6; --info-bg:#FFEFD6; --info-ink:#B4600A; --media:#000000;
+  --on-brand:#FFFFFF; --live:#268059; --pending:#A66206; --down:#B3322B;
+  --wait:#AC5C0A; --idle:#817C74; --info-bg:#FFF0DC; --info-ink:#813E11; --media:#000000;
 }
 @media (prefers-color-scheme: dark){
   :root{
     color-scheme:dark;
-    --bg:#0B1220; --surface:#141E33; --surface-2:#1B2742; --line:#27375A; --ink:#E8EEF9; --ink-2:#9AAAC6;
-    --brand:#3B8BEB; --brand-2:#2B6FD0; --brand-deep:#0B2A6B; --brand-soft:#1B2D55; --brand-ink:#06111F; --cyan:#27C3EC; --cyan-2:#1AA3CF;
-    --accent:#F2B705; --accent-ink:#15200F; --focus:#8DAEE8;
-    --ok:#6CC592; --ok-bg:#16382B; --minus:#F08068; --minus-bg:#3A211B; --plus:#8DB8F5; --plus-bg:#1B2D55; --warn-bg:#3A3110; --warn-ink:#F2D878;
+    --bg:#191A18; --surface:#252623; --surface-2:#30312D; --line:#484943; --ink:#F7F4EB; --ink-2:#C4C1B7;
+    --brand:#FFAF7D; --brand-2:#FAC09A; --brand-deep:#FFC19A; --brand-soft:#483224; --brand-ink:#241A13; --cyan:#FFAC7B; --cyan-2:#FFBC9B;
+    --accent:#FFA16A; --accent-ink:#242421; --focus:#FFB07D; --header:#20211E; --action:#FFA16A; --action-ink:#242421;
+    --live:#7BD8AC; --pending:#FFCB64; --down:#FF9588;
+    --ok:#89D4AF; --ok-bg:#1D382C; --minus:#FF9F8E; --minus-bg:#492923; --plus:#9DCEEC; --plus-bg:#203641; --warn-bg:#463617; --warn-ink:#F2D878;
     --shadow:0 8px 28px rgba(0,0,0,.4); --shadow-s:0 2px 10px rgba(0,0,0,.3);
-    --info-bg:#3F3018; --info-ink:#F5C26B;
+    --info-bg:#463321; --info-ink:#F9C784;
   }
 }
 *{box-sizing:border-box}
@@ -110,7 +111,7 @@ textarea{font-family:var(--body);font-size:13px}
 .btn{border:0;background:var(--brand-soft);color:var(--brand-deep);border-radius:var(--r-s);padding:9px 14px;font-weight:600;cursor:pointer;white-space:nowrap;text-align:center}
 @media (prefers-color-scheme: dark){.btn{color:var(--ink)}}
 .btn:hover{filter:brightness(.97)}
-.btn.primary{background:var(--brand);color:var(--brand-ink)}
+.btn.primary{background:var(--action);color:var(--action-ink)}
 .btn.danger{background:var(--minus-bg);color:var(--minus)}
 .btn.sm{padding:6px 14px;font-size:13px;border-radius:999px}
 .btn:disabled{opacity:.45;cursor:not-allowed}
@@ -677,12 +678,11 @@ details.devd[open] summary::after{transform:rotate(180deg)}
 /* ===== unslop polish: warna solid, bayangan netral, bobot huruf lebih tenang ===== */
 :root{--shadow:0 4px 16px rgba(15,27,51,.08);--shadow-s:0 1px 4px rgba(15,27,51,.06)}
 @media (prefers-color-scheme: dark){:root{--shadow:0 4px 16px rgba(0,0,0,.35);--shadow-s:0 1px 4px rgba(0,0,0,.25)}}
-.login-wrap{background:var(--brand-deep)}
-.login-box{border-radius:var(--r-l);box-shadow:0 12px 32px rgba(0,0,0,.2)}
+.login-wrap{background:var(--bg)}
+.login-box{border-radius:var(--r-l);box-shadow:var(--shadow);border:1px solid var(--line)}
 .login-box h1{font-weight:600;letter-spacing:0}
 .mark{font-weight:600;letter-spacing:0}
-.top{background:var(--brand)}
-@media (prefers-color-scheme: dark){.top{background:var(--brand-deep)}}
+.top{background:var(--header);--on-brand:var(--ink)}
 .brand-t{font-weight:600}
 .devchip b{font-weight:600}
 .sync{font-weight:500}
@@ -747,3 +747,29 @@ input:focus,textarea:focus{box-shadow:0 0 0 3px color-mix(in srgb,var(--brand) 3
 }
 
 .pc-match{margin:4px 0;font-size:14px;font-weight:600;color:var(--ok)}
+
+/* Klop 02B */
+.klop-login img,.brand img{display:block;height:auto}
+.klop-login img{margin:0 auto 8px}
+.login-box p{text-align:center;line-height:1.5}
+.brand picture{flex:none}
+.brand>div{padding-left:12px;border-left:1px solid color-mix(in srgb,var(--ink) 22%,transparent)}
+.brand-s,.greet-hi{color:var(--ink-2);opacity:1}
+.top .hdr-btn,.top .sess-note,.top .devchip .dv-pen,.top .sync-info{background:var(--surface);border:1px solid var(--line);color:var(--ink)}
+.top .sync-info{border-color:var(--ink-2)}
+.top .sess-note:hover,.top .hdr-btn:hover,.top .devchip:hover .dv-pen{background:var(--brand-soft)}
+.top :focus-visible{outline-color:var(--focus)}
+.top .sync.off{color:var(--minus)}
+.scanbox{border-color:var(--ink-2)}
+.scanbox:focus-within{border-color:var(--focus);box-shadow:0 0 0 3px var(--brand-soft)}
+.prod{box-shadow:0 0 0 1px var(--brand),var(--shadow-s)}
+.q input,.tile .v,.it-q,.preview,.sync{font-variant-numeric:tabular-nums}
+input::placeholder{color:var(--ink-2);opacity:1}
+@media (max-width:760px){
+  .tabs .fab{background:var(--accent);color:var(--accent-ink);border-color:var(--surface)}
+  .tabs .fab .fab-l{color:var(--ink)}
+}
+@media (max-width:360px){.brand{gap:8px}.brand img{width:79px}.brand>div{padding-left:8px}}
+@media (prefers-color-scheme:dark){.switch input:checked + .sw::after{background:var(--brand-ink)}}
+.tile .t-k{white-space:normal;line-height:1.25}
+.tile.t-wait{--tc:var(--ink-2)}

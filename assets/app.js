@@ -807,7 +807,7 @@ async function closeCam(){
 function renderHeader(){
   const s = curSession();
   const label = MODE === 'hitung' ? 'Hitung' : 'Opname';
-  $('#brandT').textContent = MODE === 'hitung' ? 'Hitung Stok' : 'Stok Opname';
+  $('#brandT').textContent = MODE === 'hitung' ? 'Hitung Stok' : 'Admin';
   $('#hdrGudang').textContent = S.gudang || 'Gudang';
   $('#hdrSession').textContent = s ? s.name + (s.status === 'closed' ? ' · ditutup' : '') : 'Belum ada sesi';
   const chip = $('#devChip'); chip.classList.toggle('missing', !S.deviceName);

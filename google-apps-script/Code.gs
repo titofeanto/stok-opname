@@ -41,7 +41,7 @@ function page_(p) {
   t.url = ScriptApp.getService().getUrl();
   t.k = String(p.k || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64);
   return t.evaluate()
-    .setTitle(hitung ? "Hitung Stok" : "Stok Opname")
+    .setTitle(hitung ? "Klop · Stok Opname | Penghitung" : "Klop · Stok Opname | Admin")
     .addMetaTag("viewport", "width=device-width, initial-scale=1, viewport-fit=cover")
     .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
 }

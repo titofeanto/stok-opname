@@ -11,6 +11,9 @@ const cfg = dbg + `<script>window.APP_CONFIG = { EMBEDDED: true, APPS_SCRIPT_URL
 for (const [src, out] of [['index.html', 'Admin.html'], ['hitung.html', 'Hitung.html']]) {
   let h = fs.readFileSync(src, 'utf8');
   const n0 = h.length;
+  // Embed Klop artwork for HtmlService, which has no relative asset directory.
+  h = h.replace(/<link rel="(?:apple-touch-icon|icon)"[^>]*>/g, '')
+       .replace(/assets\/klop\/[a-z-]+\.svg/g, file => 'data:image/svg+xml;base64,' + fs.readFileSync(file).toString('base64'));
   h = h.replace(/<link rel="stylesheet" href="assets\/style\.css[^"]*">/, () => `<style>\n${css}\n</style>`)
        .replace(/<script src="assets\/config\.js[^"]*"><\/script>/, () => cfg)
        .replace(/<script src="assets\/app\.js[^"]*"><\/script>/, () => `<script>\n${js}\n</script>`);
